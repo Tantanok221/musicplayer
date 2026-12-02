@@ -157,6 +157,8 @@ fn golden_defaults_and_missing_records_remain_compatible() {
     ));
     defaults["listenbrainz_user"] = json(r#""""#);
     defaults["history_provider"] = Value::Null;
+    // Continuing with similar songs is on unless someone turned it off.
+    defaults["auto_mix"] = Value::Bool(true);
     for (actual, expected) in [
         (
             serde_json::to_value(catalog.state::<Preferences>("preferences").unwrap()).unwrap(),

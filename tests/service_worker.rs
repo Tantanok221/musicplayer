@@ -19,6 +19,8 @@ mod lifecycle;
 mod lyrics;
 #[path = "service_worker/metadata.rs"]
 mod metadata;
+#[path = "service_worker/mix.rs"]
+mod mix;
 #[path = "service_worker/playlists.rs"]
 mod playlists;
 #[path = "service_worker/preferences.rs"]

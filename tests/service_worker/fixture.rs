@@ -269,6 +269,11 @@ pub struct Library {
     /// Whether the account may start a scan, as Navidrome administrators can.
     pub scan_admin: bool,
     pub indexed_play_queue: Option<Value>,
+    /// Advertise the OpenSubsonic `sonicSimilarity` extension, as Navidrome does
+    /// with a similarity plugin such as AudioMuse-AI.
+    pub sonic_similarity: bool,
+    /// Song or artist ID, and the song IDs the server finds similar to it.
+    pub similar: Vec<(&'static str, Vec<&'static str>)>,
 }
 
 impl Default for Library {
@@ -276,6 +281,8 @@ impl Default for Library {
         Self {
             server_type: "Navidrome",
             indexed_play_queue: None,
+            sonic_similarity: false,
+            similar: vec![],
             native: Native::default(),
             tracks: vec![song("song", "album"), song("other-song", "other-album")],
             albums: vec![album("album"), album("other-album")],
@@ -536,6 +543,9 @@ async fn navidrome(
             | "getTopSongs.view"
             | "getArtistInfo2.view"
             | "getLyricsBySongId.view"
+            | "getSimilarSongs.view"
+            | "getSimilarSongs2.view"
+            | "getSonicSimilarTracks.view"
             | "scrobble.view"
             | "getSong.view"
             | "getCoverArt.view"
@@ -634,12 +644,58 @@ async fn navidrome(
             json!({"status":"ok","type":data.library.server_type,"serverVersion":"fixture"})
         }
         "getOpenSubsonicExtensions.view" if query.is_empty() => {
-            let extensions = if data.library.indexed_play_queue.is_some() {
-                json!([{"name":"indexBasedQueue", "versions":[1]}])
-            } else {
-                json!([])
-            };
+            let mut extensions = vec![];
+            if data.library.indexed_play_queue.is_some() {
+                extensions.push(json!({"name":"indexBasedQueue", "versions":[1]}));
+            }
+            if data.library.sonic_similarity {
+                extensions.push(json!({"name":"sonicSimilarity", "versions":[1]}));
+            }
             json!({"status":"ok","openSubsonicExtensions":extensions})
+        }
+        // Navidrome registers these routes only with a similarity plugin; without one they 404.
+        "getSonicSimilarTracks.view" if !data.library.sonic_similarity => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        "getSimilarSongs.view" | "getSimilarSongs2.view" | "getSonicSimilarTracks.view"
+            if query.len() == 2 && query.contains_key("id") && query.contains_key("count") =>
+        {
+            if data.library.fail_enrichment {
+                json!({"status":"failed","error":{"code":70,"message":"Fixture similarity failed"}})
+            } else {
+                let count = query["count"].parse::<usize>().unwrap();
+                let songs = data
+                    .library
+                    .similar
+                    .iter()
+                    .find(|(id, _)| *id == query["id"])
+                    .map(|(_, ids)| ids.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(count)
+                    .map(|id| {
+                        data.library
+                            .tracks
+                            .iter()
+                            .find(|t| t.id == id)
+                            .unwrap()
+                            .clone()
+                    })
+                    .collect::<Vec<_>>();
+                match endpoint.as_str() {
+                    "getSonicSimilarTracks.view" => json!({
+                        "status":"ok",
+                        "sonicMatch": songs
+                            .iter()
+                            .map(|song| json!({"entry": song, "similarity": 0.9}))
+                            .collect::<Vec<_>>(),
+                    }),
+                    "getSimilarSongs.view" => {
+                        json!({"status":"ok","similarSongs":{"song":songs}})
+                    }
+                    _ => json!({"status":"ok","similarSongs2":{"song":songs}}),
+                }
+            }
         }
         "getPlayQueueByIndex.view" if query.is_empty() => {
             json!({"status":"ok","playQueueByIndex":data.library.indexed_play_queue})

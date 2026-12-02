@@ -593,6 +593,30 @@ impl Server {
         let value = self.request("getTopSongs", &params).await?;
         Ok(serde_json::from_value(value["topSongs"]["song"].clone()).unwrap_or_default())
     }
+    /// Songs that sound like the song `id`, most similar first. Uses the
+    /// OpenSubsonic `sonicSimilarity` extension when the server offers it, as
+    /// Navidrome does with the AudioMuse-AI plugin, and otherwise getSimilarSongs.
+    pub async fn similar_songs(&self, id: &str, count: usize) -> Result<Vec<Arc<Track>>> {
+        let params = [("id", id.to_string()), ("count", count.to_string())];
+        if self.extensions.contains("sonicSimilarity")
+            && let Ok(value) = self.request("getSonicSimilarTracks", &params).await
+        {
+            return Ok(value["sonicMatch"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| serde_json::from_value(item["entry"].clone()).ok())
+                .collect());
+        }
+        let value = self.request("getSimilarSongs", &params).await?;
+        Ok(serde_json::from_value(value["similarSongs"]["song"].clone()).unwrap_or_default())
+    }
+    /// Songs like the artist `id`'s, from the server's similar-artists agent.
+    pub async fn artist_radio(&self, id: &str, count: usize) -> Result<Vec<Arc<Track>>> {
+        let params = [("id", id.to_string()), ("count", count.to_string())];
+        let value = self.request("getSimilarSongs2", &params).await?;
+        Ok(serde_json::from_value(value["similarSongs2"]["song"].clone()).unwrap_or_default())
+    }
     pub async fn lyrics(&self, track: &Track) -> Result<Lyrics> {
         if let Ok(response) = self
             .request("getLyricsBySongId", &[("id", track.id.clone())])

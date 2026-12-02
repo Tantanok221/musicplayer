@@ -14,6 +14,7 @@ pub mod listenbrainz;
 pub mod listening;
 pub mod lyrics;
 pub mod metadata;
+pub mod mix;
 pub mod model;
 pub mod musicbrainz;
 pub mod platform;

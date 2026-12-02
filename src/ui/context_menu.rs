@@ -295,6 +295,11 @@ impl MusicApp {
                         None => app.play_track(&play),
                     });
                 }))
+                .item(menu_row(Glyph::Sparkles, "Instant Mix").on_click({
+                    let service = state.service.clone();
+                    let id = track.id.clone();
+                    move |_, _, _| service.send(Command::InstantMix(id.clone()))
+                }))
                 .separator();
             let service = state.service.clone();
             let id = track.id.clone();

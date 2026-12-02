@@ -378,6 +378,8 @@ pub struct Preferences {
     /// Which service Memory lane reads; unset in preferences saved before
     /// ListenBrainz, where `history()` picks one.
     pub history_provider: Option<crate::history::HistoryProvider>,
+    /// When the last queued song starts, add songs that sound like it.
+    pub auto_mix: bool,
 }
 /// What counts as a favorite on the Favorites page.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -468,6 +470,7 @@ impl Default for Preferences {
             lan_port: None,
             listenbrainz_user: String::new(),
             history_provider: None,
+            auto_mix: true,
         }
     }
 }

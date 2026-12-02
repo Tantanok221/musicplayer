@@ -127,6 +127,49 @@ impl MusicApp {
         .into_any_element()
     }
 
+    /// Shuffle the artist's library songs, and Artist Radio for songs like
+    /// theirs, which the server picks (AudioMuse-AI through Navidrome's plugin).
+    fn artist_play_buttons(
+        &self,
+        name: &str,
+        data: &ArtistPageData,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = self.artist_id.clone();
+        let known = !id.is_empty() && id != "-1";
+        let owned = data.owned_tracks > 0;
+        let buttons = div().mt_2().flex().items_center().gap_2();
+        let shuffle = {
+            let (name, id) = (name.to_string(), id.clone());
+            Button::new("artist-shuffle")
+                .small()
+                .icon(Icon::new(Glyph::Shuffle).size_3())
+                .label("Shuffle")
+                .accessibility_label("Shuffle")
+                .on_click(cx.listener(move |app, _, _, _| {
+                    app.service
+                        .send(Command::ShuffleArtist(name.clone(), id.clone()))
+                }))
+        };
+        let radio = {
+            let name = name.to_string();
+            Button::new("artist-radio")
+                .small()
+                .ghost()
+                .icon(Icon::new(Glyph::RadioTower).size_3())
+                .label("Artist Radio")
+                .accessibility_label("Artist Radio")
+                .on_click(cx.listener(move |app, _, _, _| {
+                    app.service
+                        .send(Command::ArtistRadio(name.clone(), id.clone()))
+                }))
+        };
+        buttons
+            .when(owned, |buttons| buttons.child(shuffle))
+            .when(known, |buttons| buttons.child(radio))
+            .into_any_element()
+    }
+
     fn current_profile(&self) -> Option<Arc<ArtistProfile>> {
         let name = self.artist_name.as_deref().unwrap_or_default();
         self.account_cache
@@ -332,7 +375,8 @@ impl MusicApp {
                                     if albums.len() == 1 { "" } else { "s" }
                                 ))
                                 .into_any_element()
-                        }),
+                        })
+                        .child(self.artist_play_buttons(&name, &data, cx)),
                 ),
         );
         if let Some(profile) = &profile {

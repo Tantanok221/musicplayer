@@ -146,6 +146,24 @@ pub enum Command {
     Lyrics(Arc<Track>),
     LyricsLoaded(String, String, Result<Lyrics, String>),
     PlayIds(Vec<String>, usize),
+    /// Song ID: play it, then songs the server finds similar.
+    InstantMix(String),
+    /// Artist name and ID: play songs similar to the artist's.
+    ArtistRadio(String, String),
+    /// Artist name and ID: play the artist's library songs in random order.
+    ShuffleArtist(String, String),
+    /// A requested mix's songs arrived, for an account epoch and request;
+    /// only the latest request for the current account plays.
+    MixLoaded(
+        u64,
+        u64,
+        crate::mix::MixKind,
+        Result<Vec<Arc<Track>>, String>,
+    ),
+    /// The last queued song started playing.
+    QueueEnding(crate::mix::Ending),
+    /// Songs to add after an ending queue, for the account epoch that asked.
+    ContinuationLoaded(u64, crate::mix::Ending, Result<Vec<Arc<Track>>, String>),
     PlayAlbum(String),
     /// Plays the album's songs that match the query, as its expanded card lists them.
     PlayAlbumMatching(LibraryQuery, String),
@@ -761,9 +779,13 @@ fn forward_player_events(
     playback_sample: tokio::sync::watch::Sender<PlaybackSnapshot>,
 ) {
     let mut playback_failed = false;
+    let mut queue_end = crate::mix::QueueEnd::default();
     while let Ok(event) = player_events.recv() {
         match event {
             PlayerEvent::Snapshot(snapshot) => {
+                if let Some(ending) = queue_end.observe(&snapshot) {
+                    let _ = command_tx.send(Command::QueueEnding(ending));
+                }
                 // A new playback error is often the first sign the server went away.
                 let failed = snapshot.error.is_some();
                 if failed && !playback_failed {
@@ -784,6 +806,36 @@ fn forward_player_events(
             }
         }
     }
+}
+
+/// Ask the server for a mix's songs; the reply comes back as `MixLoaded`.
+fn request_mix(
+    runtime: &tokio::runtime::Handle,
+    tx: &Sender<Command>,
+    events: &Sender<Event>,
+    server: Option<Server>,
+    (epoch, request): (u64, u64),
+    kind: crate::mix::MixKind,
+    id: String,
+) -> Result<()> {
+    let Some(server) = server else {
+        events.send(Event::Error(format!(
+            "Sign in to a server to use {}.",
+            kind.label()
+        )))?;
+        return Ok(());
+    };
+    let tx = tx.clone();
+    runtime.spawn(async move {
+        let size = crate::mix::MIX_SIZE;
+        let result = match kind {
+            crate::mix::MixKind::Instant(_) => server.similar_songs(&id, size).await,
+            crate::mix::MixKind::Radio => server.artist_radio(&id, size).await,
+        }
+        .map_err(|error| format!("{error:#}"));
+        let _ = tx.send(Command::MixLoaded(epoch, request, kind, result));
+    });
+    Ok(())
 }
 
 fn enqueue_playlist(
@@ -1264,6 +1316,7 @@ fn run(
     let mut profile_requests = HashSet::new();
     let mut profile_pending: VecDeque<(String, String, bool)> = VecDeque::new();
     let mut top_song_requests = HashSet::new();
+    let mut mix_request = 0_u64;
     let mut deleted_playlists = HashSet::new();
     let mut submission_requests = HashSet::new();
     let mut discography_requests = HashSet::new();
@@ -2341,6 +2394,103 @@ fn run(
                 Command::PlayIds(ids, at) => {
                     let tracks = catalog.by_ids(&ids)?;
                     devices.playback_intent(&player, PlayerCommand::Replace(tracks, at));
+                }
+                Command::InstantMix(id) => {
+                    mix_request += 1;
+                    let kind = crate::mix::MixKind::Instant(
+                        catalog
+                            .by_ids(std::slice::from_ref(&id))?
+                            .into_iter()
+                            .next(),
+                    );
+                    request_mix(
+                        &runtime,
+                        &tx,
+                        &events,
+                        server.clone(),
+                        (account_epoch, mix_request),
+                        kind,
+                        id,
+                    )?;
+                }
+                Command::ArtistRadio(_, id) => {
+                    mix_request += 1;
+                    if id.is_empty() || id == "-1" {
+                        events.send(Event::Error(
+                            "Artist Radio needs an artist the server knows.".into(),
+                        ))?;
+                    } else {
+                        let kind = crate::mix::MixKind::Radio;
+                        request_mix(
+                            &runtime,
+                            &tx,
+                            &events,
+                            server.clone(),
+                            (account_epoch, mix_request),
+                            kind,
+                            id,
+                        )?;
+                    }
+                }
+                Command::MixLoaded(epoch, request, kind, result) => {
+                    if epoch == account_epoch && request == mix_request {
+                        match result.map(|similar| kind.queue(similar)) {
+                            Ok(tracks) if tracks.is_empty() => events.send(Event::Status(
+                                "No similar songs found. The server may still be analysing your library."
+                                    .into(),
+                            ))?,
+                            Ok(tracks) => {
+                                devices.playback_intent(&player, PlayerCommand::Replace(tracks, 0))
+                            }
+                            Err(error) => events.send(Event::Error(format!(
+                                "Could not start {}: {error}",
+                                kind.label()
+                            )))?,
+                        }
+                    }
+                }
+                Command::ShuffleArtist(name, id) => {
+                    use rand::seq::SliceRandom;
+                    let mut tracks = catalog.artist_tracks(&name, &id)?;
+                    if tracks.is_empty() {
+                        events.send(Event::Status(format!(
+                            "No songs by {name} in your library."
+                        )))?;
+                    } else {
+                        tracks.shuffle(&mut rand::rng());
+                        devices.playback_intent(&player, PlayerCommand::Replace(tracks, 0));
+                    }
+                }
+                Command::QueueEnding(ending) => {
+                    let prefs: Preferences = catalog.state("preferences")?;
+                    // Only this device's own queue: a controlled device keeps its own.
+                    if prefs.auto_mix
+                        && prefs.repeat == RepeatMode::Off
+                        && devices.status.remote_id().is_none()
+                        && let Some(server) = server.clone()
+                    {
+                        let tx = tx.clone();
+                        let epoch = account_epoch;
+                        runtime.spawn(async move {
+                            let result = server
+                                .similar_songs(&ending.seed, crate::mix::CONTINUATION_SIZE)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            let _ = tx.send(Command::ContinuationLoaded(epoch, ending, result));
+                        });
+                    }
+                }
+                Command::ContinuationLoaded(epoch, ending, result) => {
+                    let snapshot = playback_sample.borrow().clone();
+                    if epoch == account_epoch
+                        && let Ok(similar) = result
+                        && ending.current(&snapshot)
+                    {
+                        let additions = ending.additions(similar, &snapshot);
+                        if !additions.is_empty() {
+                            player.send(PlayerCommand::Insert(additions, Placement::Last));
+                        }
+                    }
                 }
                 Command::PlayAlbum(id) => {
                     devices.playback_intent(

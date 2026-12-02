@@ -1067,6 +1067,7 @@ impl MusicApp {
         let gain = self.preferences.gain.clone();
         let selected = gain_index(&gain);
         let sync_app = app.clone();
+        let mix_app = app.clone();
         SettingPage::new("Playback")
             .icon(Icon::new(Glyph::AudioLines))
             .group(
@@ -1120,6 +1121,38 @@ impl MusicApp {
                         "loudness",
                         "normalize",
                     ]),
+                ),
+            )
+            .group(
+                SettingGroup::new().title("Similar songs").item(
+                    SettingItem::new(
+                        "Continue with similar songs",
+                        SettingField::render({
+                            let app = mix_app;
+                            let on = self.preferences.auto_mix;
+                            move |options, _, _| {
+                                let app = app.clone();
+                                Switch::new("auto-mix")
+                                    .with_size(options.size())
+                                    .accessibility_label("Continue with similar songs")
+                                    .checked(on)
+                                    .on_change(move |value, _, cx| {
+                                        let value = *value;
+                                        let _ = app.update(cx, |app, cx| {
+                                            app.preferences.auto_mix = value;
+                                            app.save_settings(cx);
+                                            cx.notify();
+                                        });
+                                    })
+                            }
+                        }),
+                    )
+                    .description(
+                        "When the last song in the queue starts, add songs that sound like it. \
+                         Uses the server's similar songs, such as AudioMuse-AI on Navidrome. \
+                         Off while repeating.",
+                    )
+                    .keywords(["autoplay", "radio", "audiomuse", "mix", "endless"]),
                 ),
             )
             .group(
