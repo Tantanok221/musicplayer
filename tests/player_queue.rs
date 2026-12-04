@@ -1046,3 +1046,51 @@ fn output_change_while_playing_stops_with_this_platforms_wording() {
         Some("Audio output disconnected. Connect a device and retry.")
     );
 }
+
+// A pause can last longer than the reconnect threshold; only time spent
+// waiting for audio while playing counts as a stuck stream.
+const PAST_RECONNECT: Duration = Duration::from_millis(4300);
+
+#[test]
+fn resume_after_a_long_pause_keeps_the_buffered_stream() {
+    let mut player = ListeningPlayer::start(WAIT).unwrap();
+    player
+        .restart(PlayerCommand::Replace(tracks(&["song"]), 0), WAIT)
+        .unwrap();
+    // A brief wait for audio, as at the start of a track, then a pause.
+    std::thread::sleep(Duration::from_millis(200));
+    player.command(PlayerCommand::Pause).unwrap();
+    std::thread::sleep(PAST_RECONNECT);
+    player.command(PlayerCommand::Toggle).unwrap();
+    player.stays_running(Duration::from_millis(600)).unwrap();
+    assert!(player.snapshot(WAIT).unwrap().playing);
+}
+
+#[test]
+fn play_after_pausing_a_stuck_stream_still_reconnects() {
+    let mut player = ListeningPlayer::start(WAIT).unwrap();
+    player
+        .restart(PlayerCommand::Replace(tracks(&["song"]), 0), WAIT)
+        .unwrap();
+    // Playing with no audio arriving for longer than the reconnect threshold.
+    std::thread::sleep(PAST_RECONNECT);
+    player.command(PlayerCommand::Pause).unwrap();
+    player.restart(PlayerCommand::Toggle, WAIT).unwrap();
+}
+
+#[test]
+fn output_change_while_paused_keeps_the_buffered_stream() {
+    let mut player = ListeningPlayer::start(WAIT).unwrap();
+    player
+        .restart(PlayerCommand::Replace(tracks(&["song"]), 0), WAIT)
+        .unwrap();
+    player.command(PlayerCommand::Pause).unwrap();
+    player.switch_output(Some("headphones"));
+    // The paused actor checks the output device once a second.
+    std::thread::sleep(Duration::from_millis(2200));
+    player.command(PlayerCommand::Toggle).unwrap();
+    player.stays_running(Duration::from_millis(600)).unwrap();
+    let resumed = player.snapshot(WAIT).unwrap();
+    assert!(resumed.playing);
+    assert_eq!(resumed.error, None);
+}

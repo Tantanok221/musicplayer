@@ -186,6 +186,7 @@ impl Drop for PausedPlayer {
 pub struct ListeningPlayer {
     player: PausedPlayer,
     clock: Arc<Clock>,
+    output: HeadlessOutput,
     requests: Receiver<super::DecodeRequest>,
     request: Option<super::DecodeRequest>,
     previous_request: Option<super::DecodeRequest>,
@@ -195,8 +196,12 @@ impl ListeningPlayer {
     pub fn start(timeout: Duration) -> Result<Self> {
         let (send, requests) = flume::unbounded();
         let clock = Arc::new(Clock::default());
-        let player =
-            PausedPlayer::spawn_platform(PlaybackPlatform::Scripted(send), clock.clone(), timeout)?;
+        let output = HeadlessOutput::new(Some("speakers".into()).into());
+        let player = PausedPlayer::spawn_platform(
+            PlaybackPlatform::Scripted(send, output.clone()),
+            clock.clone(),
+            timeout,
+        )?;
         player
             .commands
             .send(PlayerCommand::Server(crate::server::Server::new(
@@ -209,6 +214,7 @@ impl ListeningPlayer {
         Ok(Self {
             player,
             clock,
+            output,
             requests,
             request: None,
             previous_request: None,
@@ -221,6 +227,19 @@ impl ListeningPlayer {
         let id = request.listen_id;
         self.previous_request = self.request.replace(request);
         Ok(id)
+    }
+
+    /// Changes the default output device the actor's device check sees.
+    pub fn switch_output(&self, device: Option<&str>) {
+        *self.output.lock().unwrap() = device.map(Into::into);
+    }
+
+    /// No new decoder starts within `period`: the running stream is kept.
+    pub fn stays_running(&self, period: Duration) -> Result<()> {
+        match self.requests.recv_timeout(period) {
+            Ok(request) => bail!("the stream restarted at {}s", request.position),
+            Err(_) => Ok(()),
+        }
     }
 
     pub fn progress(

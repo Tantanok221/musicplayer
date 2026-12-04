@@ -29,6 +29,36 @@ const OUTPUT_INTERRUPTED: &str =
 #[cfg(not(target_os = "macos"))]
 const OUTPUT_INTERRUPTED: &str =
     "Audio output changed or the computer woke from sleep. Press Play to resume.";
+/// How long the running stream has waited for audio while playing. A pause stops
+/// this clock without resetting it: pressing Play on a stream that was stuck
+/// still reconnects, but a brief wait before a long pause never becomes one.
+#[derive(Debug, Default)]
+struct Stall {
+    since: Option<Instant>,
+    before: Duration,
+}
+impl Stall {
+    /// Audio is flowing again, or a new stream started.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+    /// Playing with no audio: counts this moment and returns the total wait.
+    fn waiting(&mut self, now: Instant) -> Duration {
+        let since = *self.since.get_or_insert(now);
+        self.before + now.saturating_duration_since(since)
+    }
+    fn pause(&mut self, now: Instant) {
+        if let Some(since) = self.since.take() {
+            self.before += now.saturating_duration_since(since);
+        }
+    }
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.before
+            + self
+                .since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+}
 /// The longest wait for the server to start sending a track.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 mod output;
@@ -876,8 +906,9 @@ enum PlaybackPlatform {
     /// No media controls; the output device id is whatever the test scripts.
     #[cfg(feature = "test-support")]
     Headless(HeadlessOutput),
+    /// Decoder requests go to the test, and the output device id is scripted.
     #[cfg(feature = "test-support")]
-    Scripted(Sender<DecodeRequest>),
+    Scripted(Sender<DecodeRequest>, HeadlessOutput),
 }
 
 impl PlaybackPlatform {
@@ -887,7 +918,7 @@ impl PlaybackPlatform {
             #[cfg(feature = "test-support")]
             Self::Headless(output) => output.lock().unwrap().clone(),
             #[cfg(feature = "test-support")]
-            Self::Scripted(_) => Some("scripted".into()),
+            Self::Scripted(_, output) => output.lock().unwrap().clone(),
         }
     }
 
@@ -902,7 +933,7 @@ impl PlaybackPlatform {
             #[cfg(feature = "test-support")]
             Self::Headless(_) => None,
             #[cfg(feature = "test-support")]
-            Self::Scripted(_) => None,
+            Self::Scripted(..) => None,
         }
     }
 }
@@ -952,8 +983,8 @@ fn run(
     let mut original: Option<ShuffleOrder> = None;
     let mut plan_boundary = 0;
     let mut pending_output: Option<(Packet, Instant)> = None;
-    // When the current stream started waiting for audio; cleared once samples flow.
-    let mut stalled_since: Option<Instant> = None;
+    // How long the current stream has waited for audio; cleared once samples flow.
+    let mut stall = Stall::default();
     let mut media = platform.media_controls();
     // OS callbacks enter the same command queue as UI actions.
     let (media_tx, media_rx) = flume::unbounded();
@@ -1000,7 +1031,13 @@ fn run(
         if last_device_check.elapsed() >= Duration::from_secs(1) {
             let device = platform.output_id();
             let failed = device_error_rx.try_iter().next().is_some();
-            if device != output_id || failed || elapsed > 3. {
+            let paused = started && !clock.playing.load(Ordering::Relaxed);
+            if (device != output_id || failed || elapsed > 3.) && paused && device.is_some() {
+                // Paused: keep the decoder and its buffered audio. Only the output
+                // closes, and reopens on the current device from the same stream.
+                drop(output.take());
+                output_id = device;
+            } else if device != output_id || failed || elapsed > 3. {
                 base_position = if started {
                     position(&clock)
                 } else {
@@ -1266,9 +1303,11 @@ fn run(
                         listen_seed = None;
                     }
                     clock.playing.store(play, Ordering::Relaxed);
+                    if !play {
+                        stall.pause(Instant::now());
+                    }
                     // A stream stuck buffering reconnects when Play is pressed again.
-                    let stalled =
-                        stalled_since.is_some_and(|since| since.elapsed() >= STALL_RECONNECT);
+                    let stalled = stall.elapsed(Instant::now()) >= STALL_RECONNECT;
                     if play && started && stalled {
                         base_position = position(&clock);
                     }
@@ -1277,6 +1316,7 @@ fn run(
                 }
                 PlayerCommand::Pause => {
                     clock.playing.store(false, Ordering::Relaxed);
+                    stall.pause(Instant::now());
                 }
                 PlayerCommand::JumpTo(at) => {
                     if at < queue.len() {
@@ -1372,7 +1412,7 @@ fn run(
             }
         }
         if restart {
-            stalled_since = None;
+            stall.clear();
             let epoch = clock.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             clock.finished.store(false, Ordering::Relaxed);
             clock.buffering.store(true, Ordering::Relaxed);
@@ -1402,7 +1442,7 @@ fn run(
                 let runtime = runtime.clone();
                 match &platform {
                     #[cfg(feature = "test-support")]
-                    PlaybackPlatform::Scripted(requests) => requests.send(request)?,
+                    PlaybackPlatform::Scripted(requests, _) => requests.send(request)?,
                     _ => {
                         std::thread::Builder::new()
                             .name("sonora-decoder".into())
@@ -1510,23 +1550,22 @@ fn run(
             }
         }
         if !(started && clock.buffering.load(Ordering::Relaxed)) {
-            stalled_since = None;
-        } else if clock.playing.load(Ordering::Relaxed) {
-            let since = *stalled_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= STALL_TIMEOUT {
-                stalled_since = None;
-                base_position = position(&clock);
-                started = false;
-                pending_output = None;
-                error = Some(
-                    "Lost connection to the server while buffering. Check your internet connection, then press Retry."
-                        .into(),
-                );
-                clock.playing.store(false, Ordering::Relaxed);
-                clock.buffering.store(false, Ordering::Relaxed);
-                clock.epoch.fetch_add(1, Ordering::AcqRel);
-                drop(output.take());
-            }
+            stall.clear();
+        } else if !clock.playing.load(Ordering::Relaxed) {
+            stall.pause(Instant::now());
+        } else if stall.waiting(Instant::now()) >= STALL_TIMEOUT {
+            stall.clear();
+            base_position = position(&clock);
+            started = false;
+            pending_output = None;
+            error = Some(
+                "Lost connection to the server while buffering. Check your internet connection, then press Retry."
+                    .into(),
+            );
+            clock.playing.store(false, Ordering::Relaxed);
+            clock.buffering.store(false, Ordering::Relaxed);
+            clock.epoch.fetch_add(1, Ordering::AcqRel);
+            drop(output.take());
         }
         clock.cancel_stale_downloads();
         if clock.finished.swap(false, Ordering::AcqRel) {
@@ -1641,6 +1680,25 @@ fn retag(queue: &mut [Arc<Track>], edits: &mut QueueEdits, old: &str, track: &Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stall_counts_only_waiting_while_playing() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut stall = Stall::default();
+        assert_eq!(stall.waiting(at(0)), Duration::ZERO);
+        assert_eq!(stall.waiting(at(1)), Duration::from_secs(1));
+        // A long pause adds nothing.
+        stall.pause(at(1));
+        assert_eq!(stall.elapsed(at(60)), Duration::from_secs(1));
+        // Waiting again after Play continues from the earlier total.
+        assert_eq!(stall.waiting(at(60)), Duration::from_secs(1));
+        assert_eq!(stall.waiting(at(64)), Duration::from_secs(5));
+        stall.pause(at(64));
+        stall.pause(at(70));
+        assert_eq!(stall.elapsed(at(90)), Duration::from_secs(5));
+        stall.clear();
+        assert_eq!(stall.elapsed(at(90)), Duration::ZERO);
+    }
     fn format(rate: u32, channels: u16) -> AudioFormat {
         AudioFormat {
             rate: rate.try_into().unwrap(),
