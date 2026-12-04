@@ -26,7 +26,7 @@ impl MusicApp {
         for value in self
             .tracks
             .iter_mut()
-            .chain(self.group_tracks.values_mut().flatten())
+            .chain(self.group_tracks.tracks_mut())
             .chain(
                 self.highlight_album
                     .iter_mut()
@@ -59,7 +59,7 @@ impl MusicApp {
         self.selected
             .iter()
             .chain(&self.tracks)
-            .chain(self.group_tracks.values().flatten())
+            .chain(self.group_tracks.tracks())
             .chain(self.highlight_album.iter().flat_map(|(_, tracks)| tracks))
             .chain(self.playback.queue.iter())
             .chain(

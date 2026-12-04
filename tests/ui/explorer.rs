@@ -388,3 +388,33 @@ fn stale_search_results_cannot_replace_newer_explorer_results(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn rating_an_open_album_keeps_its_songs_while_the_view_refreshes(cx: &mut TestAppContext) {
+    let (_dir, mut fixture, window, app) = start_explorer(cx);
+    fixture.click(window, "explorer-album-album-1", cx);
+    let song = "row-group-album-1-0";
+    cx.update_window(window, |_, window, _| assert!(window.find(song).visible()))
+        .unwrap();
+
+    fixture.click(window, "album-rating-album-1-4", cx);
+    fixture.confirm_mutation();
+    // Under a rating filter or sort the worker follows the save with a fresh
+    // view; the open panel's songs reload behind it without blanking.
+    fixture.hold_group_tracks();
+    fixture.refresh_view();
+    fixture.settle(window, cx);
+    fixture.diagnose("view refreshed, songs reloading", window, &app, cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find(song).visible(), "the panel blanked its songs");
+        assert!(window.find("explorer-album-album-1").visible());
+    })
+    .unwrap();
+    assert!(
+        fixture.deliver_group_tracks(),
+        "the songs were not reloaded"
+    );
+    fixture.settle(window, cx);
+    cx.update_window(window, |_, window, _| assert!(window.find(song).visible()))
+        .unwrap();
+}

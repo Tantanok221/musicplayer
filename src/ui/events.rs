@@ -159,8 +159,10 @@ impl MusicApp {
                                 + usize::from(self.alphabet_jump.is_some()),
                         );
                     }
-                    self.group_requested.clear();
-                    self.group_tracks.clear();
+                    // The same query again: open panels keep their songs while they reload.
+                    let shown: std::collections::HashSet<&str> =
+                        self.view.albums.iter().map(|a| a.id.as_str()).collect();
+                    self.group_tracks.refresh(|album| shown.contains(album));
                     if self.selected_album.as_ref().is_some_and(|selected| {
                         !self.view.albums.iter().any(|a| a.id == selected.id)
                     }) {
@@ -189,7 +191,7 @@ impl MusicApp {
             }
             Event::GroupTracks(request, id, tracks) => {
                 if request == self.request {
-                    self.group_tracks.insert(id.clone(), tracks);
+                    self.group_tracks.loaded(id.clone(), tracks);
                     if let Some(index) = self.view.albums.iter().position(|a| a.id == id) {
                         self.album_list.splice(index..index + 1, 1);
                         let row = self.cover_rows().row_for_album(index);

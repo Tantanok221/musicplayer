@@ -17,6 +17,7 @@ pub mod metadata;
 pub mod mix;
 pub mod model;
 pub mod musicbrainz;
+pub mod panel_songs;
 pub mod platform;
 pub mod playback;
 pub mod playlists;

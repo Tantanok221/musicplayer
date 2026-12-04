@@ -196,7 +196,6 @@ impl MusicApp {
         self.missing_expanded = false;
         self.soulseek = None;
         self.group_tracks.clear();
-        self.group_requested.clear();
         self.search_text.clear();
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));

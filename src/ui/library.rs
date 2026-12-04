@@ -41,7 +41,6 @@ impl MusicApp {
             self.explorer_query = self.query.clone();
         }
         self.request = self.service.query(self.query.clone());
-        self.group_requested.clear();
         self.group_tracks.clear();
         self.selected_album = None;
         self.loading_more = false;
@@ -168,7 +167,7 @@ impl MusicApp {
     }
 
     pub(super) fn request_group(&mut self, id: &str) {
-        if !self.group_tracks.contains_key(id) && self.group_requested.insert(id.into()) {
+        if self.group_tracks.request(id) {
             self.service.send(Command::GroupTracks(
                 self.request,
                 if self.artist_name.is_some() {

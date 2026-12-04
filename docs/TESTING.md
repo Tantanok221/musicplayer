@@ -27,7 +27,7 @@ worker suite to expose flaky timing.
 | Feature | UI code (`src/ui/`) | Pure logic | Tests |
 | --- | --- | --- | --- |
 | Tabs, Back/Forward | `tabs.rs`, `navigation.rs` | `browser::{Tabs, History}` | `tests/ui/tabs.rs`, `tests/browser.rs` |
-| Music Explorer, navigator, sorting, cover settling | `library.rs`, `navigator.rs`, `sorting_controls.rs` | `catalog`, `sorting`, `browser`, `ui::library::ArtSettle` | `tests/ui/{explorer,large_library}.rs`, `tests/{sorting,catalog,navigator}.rs`, `ui::library` unit tests |
+| Music Explorer, navigator, sorting, cover settling, album panel songs | `library.rs`, `navigator.rs`, `sorting_controls.rs`, `albums.rs` | `catalog`, `sorting`, `browser`, `ui::library::ArtSettle`, `panel_songs::PanelSongs` | `tests/ui/{explorer,large_library}.rs`, `tests/{sorting,catalog,navigator}.rs`, `ui::library` and `panel_songs` unit tests |
 | Album and song favorites/ratings | `feedback.rs`, `album_feedback.rs` | `feedback::{Feedback, optimistic_*}` | `tests/ui/{album_feedback,song_feedback,worker}.rs`, `tests/service_worker/feedback.rs`, `feedback` unit tests |
 | Artist pages, albums | `artist_page.rs`, `albums.rs` | `artists`, `discography` | `tests/ui/artists.rs`, `tests/service_worker/{artists,metadata}.rs` |
 | Listening history clients (unused since Discover was removed) | — | `history` (`ListeningHistory`, `HistorySources`, `seasons_between`, `stale_seasons`), `listenbrainz`, `lastfm` | unit tests in `src/history.rs` and `src/listenbrainz.rs`, `tests/history.rs`, `tests/platform.rs` |
