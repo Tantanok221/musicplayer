@@ -39,9 +39,20 @@ cat > "$app_path/Contents/Info.plist" <<'PLIST'
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
-# Ad-hoc by default. A stable identity (SONORA_CODESIGN_IDENTITY) keeps macOS
-# from asking for Local Network access again after each update.
-/usr/bin/codesign --force --sign "${SONORA_CODESIGN_IDENTITY:--}" "$app_path"
+# macOS ties privacy grants (Local Network, files on network volumes) to the
+# signing identity. One stable identity for local builds and releases keeps
+# them across rebuilds and updates; an ad-hoc signature changes every build.
+# SONORA_CODESIGN_IDENTITY wins, then a "Sonora Code Signing" certificate in
+# the keychain (the one the release secrets hold), then ad hoc.
+identity="${SONORA_CODESIGN_IDENTITY:-}"
+if [[ -z "$identity" ]] &&
+  /usr/bin/security find-identity -p codesigning | grep -q '"Sonora Code Signing"'; then
+  identity="Sonora Code Signing"
+fi
+if [[ -z "$identity" ]]; then
+  print -u2 'No "Sonora Code Signing" certificate: signing ad hoc, so macOS asks for permissions again.'
+fi
+/usr/bin/codesign --force --sign "${identity:--}" "$app_path"
 destination="$PWD/dist/Sonora.app"
 # Replace the bundle without overwriting the running executable's inode.
 if [[ -d "$destination" ]]; then
