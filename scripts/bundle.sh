@@ -2,9 +2,11 @@
 set -euo pipefail
 cd "${0:A:h:h}"
 profile="${1:-release}"
+# CI runners install cargo outside ~/.cargo, so prefer the one on PATH.
+cargo_bin="${CARGO:-$(command -v cargo || print -r -- "$HOME/.cargo/bin/cargo")}"
 case "$profile" in
-  release) "${CARGO:-$HOME/.cargo/bin/cargo}" build --release ;;
-  debug) "${CARGO:-$HOME/.cargo/bin/cargo}" build ;;
+  release) "$cargo_bin" build --release ;;
+  debug) "$cargo_bin" build ;;
   *) print -u2 'Usage: scripts/bundle.sh [release|debug]'; exit 1 ;;
 esac
 mkdir -p "$PWD/dist"
