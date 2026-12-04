@@ -59,6 +59,8 @@ pub struct MissingRelease {
 pub struct DiscographyView {
     pub loading: bool,
     pub missing: Vec<MissingRelease>,
+    /// Why the last lookup failed, while nothing is cached to show instead.
+    pub error: Option<String>,
 }
 
 pub fn is_various_artists(name: &str, mbid: &str) -> bool {

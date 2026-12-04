@@ -359,3 +359,80 @@ fn completed_download_waits_for_library_scan_and_clear_sends_only_dismiss(cx: &m
     .unwrap();
     fixture.assert_script_finished();
 }
+
+#[gpui_kit::test]
+fn failed_discography_check_shows_why_and_retry_checks_again(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(sonora::ui::tab_bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::open(&dir.path().join("catalog.sqlite"));
+    fixture.seed();
+    let (window, app) = fixture.mount(cx);
+    fixture.settle(window, cx);
+    fixture.click(window, "new-tab", cx);
+    fixture.click(window, ARTIST_TARGET, cx);
+    let key = cache_key(ARTIST, "artist-1");
+    fixture.backend.emit(Event::Discography(
+        key.clone(),
+        Arc::new(DiscographyView {
+            error: Some("MusicBrainz is busy right now. Wait a minute and try again.".into()),
+            ..Default::default()
+        }),
+    ));
+    fixture.settle(window, cx);
+    reveal(&mut fixture, window, "discography-retry", cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("discography-error").label(),
+            Some(
+                "Couldn't check the discography: MusicBrainz is busy right now. Wait a minute and try again."
+            )
+        );
+    })
+    .unwrap();
+
+    let checking = key.clone();
+    fixture.expect("retry discography", move |command, _| {
+        assert!(
+            matches!(command, Command::Discography(name, id) if name == ARTIST && id == "artist-1")
+        );
+        vec![Event::Discography(
+            checking,
+            Arc::new(DiscographyView {
+                loading: true,
+                ..Default::default()
+            }),
+        )]
+    });
+    fixture.click(window, "discography-retry", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("discography-error").is_none());
+        assert!(window.find("discography-checking").visible());
+    })
+    .unwrap();
+
+    fixture.backend.emit(Event::Discography(
+        key,
+        Arc::new(DiscographyView {
+            missing: vec![MissingRelease {
+                id: "missing".into(),
+                title: "Missing album".into(),
+                kind: "Album".into(),
+                core: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    ));
+    fixture.settle(window, cx);
+    reveal(&mut fixture, window, "missing-release-missing", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("discography-checking").is_none());
+        assert!(window.find("missing-release-missing").visible());
+    })
+    .unwrap();
+    fixture.assert_script_finished();
+    fixture.diagnose("discography retry", window, &app, cx);
+}

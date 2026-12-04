@@ -257,7 +257,8 @@ pub struct Library {
     pub hold_endpoint: Option<&'static str>,
     pub fail_artwork: bool,
     pub fail_enrichment: bool,
-    /// How many MusicBrainz searches answer 503 "busy" before the next succeeds.
+    /// How many MusicBrainz searches and discography pages answer 503 "busy"
+    /// before the next succeeds.
     pub musicbrainz_busy: usize,
     /// The `structuredLyrics` versions getLyricsBySongId answers with.
     pub structured_lyrics: Value,
@@ -1199,7 +1200,11 @@ async fn metadata(
     }
     state.record(Request::new("metadata/release", &[]));
     let (hold, releases, prolific) = {
-        let data = state.data.lock().unwrap();
+        let mut data = state.data.lock().unwrap();
+        if data.library.musicbrainz_busy > 0 {
+            data.library.musicbrainz_busy -= 1;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         (
             data.library.hold_metadata,
             data.library.releases.clone(),

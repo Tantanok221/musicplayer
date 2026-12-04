@@ -3,7 +3,7 @@ use sonora::{
     artists::cache_key,
     discography::Discography,
     model::{Album, Track},
-    service::{Command, Event},
+    service::{Command, Connection, Event},
 };
 
 #[test]
@@ -175,5 +175,80 @@ fn prolific_artist_refresh_goes_straight_to_the_release_group_overview() {
     missing_count(&fixture, 2);
     assert_eq!(count(&fixture, "metadata/release"), 1);
     assert_eq!(count(&fixture, "metadata/release-groups"), 2);
+    fixture.finish();
+}
+
+#[test]
+fn artist_opened_while_offline_gets_its_discography_once_connected() {
+    let fixture = Fixture::new(Library::default());
+    fixture.seed();
+    fixture.edit_library(|library| library.offline = true);
+    let mut worker = fixture.start();
+    worker.wait_ready(WAIT).unwrap();
+    event(&worker, |event| {
+        matches!(event, Event::Connection(Connection::Offline(_)))
+    });
+    worker
+        .service()
+        .send(Command::Artist(7, "Fixture Artist".into(), "artist".into()));
+    event(&worker, |event| matches!(event, Event::Artist(7, _)));
+    assert_eq!(count(&fixture, "metadata/release"), 0);
+    fixture.edit_library(|library| library.offline = false);
+    worker.service().send(Command::CheckConnection(true));
+    event(&worker, |event| {
+        matches!(event, Event::Connection(Connection::Online))
+    });
+    let Event::Discography(_, result) = event(
+        &worker,
+        |event| matches!(event, Event::Discography(_, result) if !result.missing.is_empty()),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(result.missing[0].id, "missing-release");
+    assert_eq!(result.error, None);
+    worker.shutdown(WAIT).unwrap();
+    fixture.finish();
+}
+
+#[test]
+fn failed_discography_lookup_reports_why_and_a_retry_loads_it() {
+    // Busy on every attempt the client makes, so the first lookup gives up.
+    let fixture = Fixture::new(Library {
+        musicbrainz_busy: 4,
+        ..Library::default()
+    });
+    let mut worker = fixture.start();
+    worker.wait_ready(WAIT).unwrap();
+    synced(&worker);
+    let request = || Command::Discography("Fixture Artist".into(), "artist".into());
+    worker.service().send(request());
+    let Event::Discography(_, failed) = event(
+        &worker,
+        |event| matches!(event, Event::Discography(_, result) if !result.loading && result.error.is_some()),
+    ) else {
+        unreachable!()
+    };
+    assert!(failed.missing.is_empty());
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("MusicBrainz is busy")
+    );
+    let key = format!("discography:v1:{}", cache_key("Fixture Artist", "artist"));
+    let cached: Option<Discography> = fixture.catalog().state(&key).unwrap();
+    assert!(cached.is_none(), "a failed lookup caches nothing");
+
+    worker.service().send(request());
+    let Event::Discography(_, loaded) = event(
+        &worker,
+        |event| matches!(event, Event::Discography(_, result) if !result.loading && !result.missing.is_empty()),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(loaded.missing[0].id, "missing-release");
+    assert_eq!(loaded.error, None);
+    worker.shutdown(WAIT).unwrap();
     fixture.finish();
 }

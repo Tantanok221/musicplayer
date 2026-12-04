@@ -200,6 +200,7 @@ fn unowned_similar_artist_opens_its_artist_page_with_a_not_in_library_label(
                 core: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }),
     ));
     f.settle(window, cx);

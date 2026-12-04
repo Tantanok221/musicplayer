@@ -391,14 +391,52 @@ impl MusicApp {
         shown.sort_by_key(|release| !job(release));
         let others = view.missing.len() - shown.len();
         if shown.is_empty() && others == 0 {
-            return view.loading.then(|| {
+            if view.loading {
+                return Some(
+                    div()
+                        .id("discography-checking")
+                        .test_support()
+                        .mt_5()
+                        .text_size(px(11.))
+                        .text_color(colors.muted)
+                        .child("Checking discography…")
+                        .into_any_element(),
+                );
+            }
+            let error = view.error.clone()?;
+            let message = format!("Couldn't check the discography: {error}");
+            let name = name.to_string();
+            return Some(
                 div()
                     .mt_5()
-                    .text_size(px(11.))
-                    .text_color(colors.muted)
-                    .child("Checking discography…")
-                    .into_any_element()
-            });
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("discography-error")
+                            .test_support()
+                            .aria_label(message.clone())
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .child(message),
+                    )
+                    .child(
+                        Button::new("discography-retry")
+                            .ghost()
+                            .small()
+                            .label("Retry")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.service.send(Command::Discography(
+                                    name.clone(),
+                                    app.artist_id.clone(),
+                                ));
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
         }
         let (columns, side) = cover_layout((self.library_width - 8.).max(0.));
         let limit = if self.missing_expanded {

@@ -920,6 +920,7 @@ fn discography_view(
         return Ok(DiscographyView {
             loading,
             missing: Vec::new(),
+            error: None,
         });
     };
     let albums = catalog.artist_releases(name, id)?;
@@ -946,6 +947,7 @@ fn discography_view(
     Ok(DiscographyView {
         loading: false,
         missing: discography::missing(&cached, &library, &today),
+        error: None,
     })
 }
 
@@ -958,14 +960,24 @@ fn publish_discography(
     id: &str,
     loading: bool,
 ) -> Result<()> {
-    let key = cache_key(name, id);
     let view = discography_view(catalog, name, id, loading)?;
+    publish_discography_view(catalog, events, cache_key(name, id), view)
+}
+
+fn publish_discography_view(
+    catalog: &Catalog,
+    events: &Sender<Event>,
+    key: String,
+    view: DiscographyView,
+) -> Result<()> {
     let mut jobs: Vec<DownloadJob> = catalog.state(DOWNLOADS)?;
     let before = jobs.len();
+    // A failed lookup says nothing about what the library holds.
     jobs.retain(|job| {
         job.artist != key
             || job.state == JobState::Active
             || view.loading
+            || view.error.is_some()
             || view.missing.iter().any(|release| release.id == job.release)
     });
     if jobs.len() != before {
@@ -1601,6 +1613,10 @@ fn run(
                     player.send(PlayerCommand::Server(value.clone()));
                     server = Some(value.clone());
                     artwork_queue.retry_failed(artwork_clock.now());
+                    // An artist page opened while offline skipped its lookup.
+                    if let Some((_, name, id)) = &open_artist {
+                        let _ = tx.send(Command::Discography(name.clone(), id.clone()));
+                    }
                     events.send(Event::Connected(
                         value.account.clone(),
                         label,
@@ -1861,11 +1877,22 @@ fn run(
                 Command::DiscographyLoaded(namespace, key, name, id, result) => {
                     discography_requests.remove(&(namespace.clone(), key.clone()));
                     if account.as_ref().map(Account::namespace) == Some(namespace) {
-                        // A failed lookup keeps whatever was cached; the section just stays as it was.
-                        if let Ok(found) = result {
-                            catalog.set_state(&format!("discography:v1:{key}"), &Some(&found))?;
+                        let state = format!("discography:v1:{key}");
+                        match result {
+                            Ok(found) => {
+                                catalog.set_state(&state, &Some(&found))?;
+                                publish_discography(&catalog, &events, &name, &id, false)?;
+                            }
+                            // A failed lookup keeps whatever was cached; with nothing
+                            // cached, the page says why the section is empty.
+                            Err(error) => {
+                                let mut view = discography_view(&catalog, &name, &id, false)?;
+                                if catalog.state::<Option<Discography>>(&state)?.is_none() {
+                                    view.error = Some(error);
+                                }
+                                publish_discography_view(&catalog, &events, key, view)?;
+                            }
                         }
-                        publish_discography(&catalog, &events, &name, &id, false)?;
                     }
                 }
                 Command::ReleaseDetails(group) => {
