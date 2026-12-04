@@ -425,3 +425,51 @@ fn delayed_player_save_from_previous_account_cannot_replace_the_new_accounts_que
     a.finish();
     b.finish();
 }
+
+#[test]
+fn signing_in_to_a_new_account_keeps_the_configured_settings_and_tabs() {
+    let a = Fixture::new(Library::default());
+    let b = Fixture::new(Library::default());
+    let mut worker = a.start_paused();
+    synced(&worker);
+    let mut tabs = sonora::browser::Tabs::default();
+    tabs.tabs.truncate(2);
+    tabs.active = 1;
+    let configured = Preferences {
+        volume: 0.37,
+        all_missing_releases: true,
+        downloads: sonora::model::DownloadPreferences {
+            enabled: true,
+            url: "http://127.0.0.1:1/slskd".into(),
+        },
+        tabs: tabs.clone(),
+        ..Default::default()
+    };
+    worker.service().send(Command::Preferences(configured));
+
+    // The same server reached at a new address is a new account catalog.
+    let catalog = switch_account(&worker, &a, &b);
+    let carried: Preferences = catalog.state("preferences").unwrap();
+    assert_eq!(carried.volume, 0.37);
+    assert!(carried.all_missing_releases);
+    assert!(carried.downloads.enabled);
+    assert_eq!(carried.tabs, tabs);
+
+    // Each account then keeps its own: B's change does not reach A.
+    worker.service().send(Command::Preferences(Preferences {
+        volume: 0.8,
+        ..carried
+    }));
+    worker
+        .service()
+        .send(Command::Connect(a.account.clone(), "".into()));
+    let Event::Ready(_, back) = event(&worker, |e| matches!(e, Event::Ready(..))) else {
+        unreachable!()
+    };
+    assert_eq!(back.volume, 0.37);
+    assert_eq!(back.tabs, tabs);
+    synced(&worker);
+    worker.shutdown(WAIT).unwrap();
+    a.finish();
+    b.finish();
+}

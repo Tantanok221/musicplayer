@@ -1590,9 +1590,18 @@ fn run(
                         }
                         artwork_queue = ArtworkQueue::default();
                         profile_pending.clear();
+                        let previous: Preferences = catalog.state("preferences")?;
                         catalog = Catalog::open(&catalog_path(&paths, Some(&value.account)))?;
                         account_epoch += 1;
-                        let prefs: Preferences = catalog.state("preferences")?;
+                        // A new account, such as the same server at a new address, starts
+                        // from the settings and tabs in use rather than the defaults.
+                        let prefs = match catalog.state::<Option<Preferences>>("preferences")? {
+                            Some(prefs) => prefs,
+                            None => {
+                                catalog.set_state("preferences", &previous)?;
+                                previous
+                            }
+                        };
                         player.send(PlayerCommand::Preferences(Box::new(prefs.clone())));
                         restore_queue(&catalog, &player, value.account.namespace())?;
                         events.send(Event::Ready(Some(value.account.clone()), prefs))?;
