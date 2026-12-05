@@ -942,9 +942,7 @@ impl OrtVocalSeparator {
         {
             // Prefer CoreML on Apple Silicon / macOS with automatic CPU fallback.
             builder = builder
-                .with_execution_providers([
-                    ort::execution_providers::CoreMLExecutionProvider::default().build(),
-                ])
+                .with_execution_providers([ort::ep::CoreML::default().build()])
                 .map_err(|e| anyhow::anyhow!("configure CoreML execution provider: {e}"))?;
         }
         let threads = std::thread::available_parallelism()
