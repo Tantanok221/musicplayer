@@ -212,3 +212,71 @@ fn unowned_similar_artist_opens_its_artist_page_with_a_not_in_library_label(
     f.assert_script_finished();
     f.diagnose("unowned similar artist page", window, &app, cx);
 }
+
+#[gpui_kit::test]
+fn album_panel_songs_show_featured_artists_that_open_their_artist_page(cx: &mut TestAppContext) {
+    use gpui_kit::px;
+    use sonora::model::{NamedId, Track};
+    let (_dir, mut f, window, app) = start(cx);
+    let solo = f.catalog.by_ids(&["track-1".into()]).unwrap()[0].clone();
+    let duet = Track {
+        id: "track-duet".into(),
+        title: "Duet song".into(),
+        track: Some(2),
+        display_artist: format!("{ARTIST} feat. {SECOND_ARTIST}"),
+        artists: vec![
+            NamedId {
+                id: "artist-1".into(),
+                name: ARTIST.into(),
+            },
+            NamedId {
+                id: "artist-2".into(),
+                name: SECOND_ARTIST.into(),
+            },
+        ],
+        ..(*solo).clone()
+    };
+    f.catalog.put_tracks(&[duet], 1).unwrap();
+    f.click(window, ("workspace-tab", 1_u64), cx);
+    f.click(window, "explorer-album-album-1", cx);
+    f.diagnose("album panel with a featured artist", window, &app, cx);
+    cx.update_window(window, |_, window, _| {
+        // Only the guest is listed: the album's own artist goes without saying.
+        let guest = window.find("featured-track-duet-0");
+        assert!(guest.visible());
+        assert_eq!(
+            guest.label(),
+            Some(format!("Open artist {SECOND_ARTIST}").as_str())
+        );
+        assert!(window.try_find("featured-track-duet-1").is_none());
+        assert!(window.try_find("featured-track-1-0").is_none());
+        // Under the song's title, inside its row.
+        let duet = (0..2)
+            .map(|i| format!("group-album-1-{i}"))
+            .find(|key| {
+                window
+                    .find(format!("row-{key}"))
+                    .label()
+                    .is_some_and(|label| label.starts_with("Duet song"))
+            })
+            .unwrap();
+        let title = window.find(format!("row-title-{duet}")).bounds();
+        let row = window.find(format!("row-{duet}")).bounds();
+        let guest = guest.bounds();
+        assert!(
+            guest.origin.y >= title.origin.y + px(10.),
+            "{guest:?} vs {title:?}"
+        );
+        assert!(guest.origin.x >= title.origin.x);
+        assert!(guest.origin.y + guest.size.height <= row.origin.y + row.size.height);
+    })
+    .unwrap();
+
+    f.click(window, "featured-track-duet-0", cx);
+    f.settle(window, cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find("artist-release-album-3").visible());
+        assert!(window.try_find("artist-release-album-1").is_none());
+    })
+    .unwrap();
+}

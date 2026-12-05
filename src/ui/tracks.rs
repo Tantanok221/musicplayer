@@ -88,7 +88,29 @@ impl MusicApp {
         popular: Option<bool>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.track_row_featuring(track, number, key, position, popular, Vec::new(), cx)
+    }
+
+    /// A song row with `featured` artists named in gray under its title;
+    /// each name opens that artist's page.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn track_row_featuring(
+        &mut self,
+        track: Arc<Track>,
+        number: usize,
+        key: String,
+        position: Option<TrackPosition>,
+        popular: Option<bool>,
+        featured: Vec<NamedId>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = ink(cx);
+        let featured = (!featured.is_empty()).then(|| {
+            div()
+                .text_size(px(10.))
+                .text_color(colors.muted)
+                .child(self.artist_links(featured, format!("featured-{}", track.id), cx))
+        });
         let selected = if self.selection.len() > 1 {
             self.selection.contains(&track.id)
         } else {
@@ -126,7 +148,7 @@ impl MusicApp {
             ))
             .w_full()
             .min_w_0()
-            .h(px(27.))
+            .h(px(if featured.is_some() { 38. } else { 27. }))
             .px_1()
             .flex()
             .items_center()
@@ -179,9 +201,15 @@ impl MusicApp {
                     .min_w_0()
                     .when(playlist_columns.is_some(), |title| title.min_w(px(180.)))
                     .flex_1()
-                    .truncate()
-                    .text_color(if active { colors.accent } else { colors.text })
-                    .child(track.title.clone()),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(if active { colors.accent } else { colors.text })
+                            .child(track.title.clone()),
+                    )
+                    .children(featured),
             )
             .when_some(playlist_columns.as_ref(), |row, columns| {
                 row.children(

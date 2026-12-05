@@ -323,9 +323,15 @@ impl MusicApp {
             .gap(px(3.));
         // Fixed-height rows must stay on one line; wrapped credits would spill
         // into the next row.
-        if ["footer", "queue-artist", "card-artist", "playlist-link-"]
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
+        if [
+            "footer",
+            "queue-artist",
+            "card-artist",
+            "playlist-link-",
+            "featured-",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
         {
             links = links.flex_nowrap().overflow_hidden();
         }

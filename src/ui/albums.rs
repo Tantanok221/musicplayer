@@ -266,7 +266,8 @@ impl MusicApp {
             ));
         }
         if let Some(tracks) = tracks {
-            let popular = self.popular_tracks(&album.id, &album.artist_credits());
+            let album_artists = album.artist_credits();
+            let popular = self.popular_tracks(&album.id, &album_artists);
             let discs = tracks
                 .iter()
                 .filter_map(|(track, _, _)| track.disc_number)
@@ -286,7 +287,10 @@ impl MusicApp {
                 }
                 let number = track.track.unwrap_or(i as u32 + 1) as usize;
                 let flame = Some(popular.contains(&track.id));
-                right = right.child(self.track_row(track, number, key, position, flame, cx));
+                let featured = crate::panel_songs::featured_artists(&track, &album_artists);
+                right = right.child(
+                    self.track_row_featuring(track, number, key, position, flame, featured, cx),
+                );
             }
         } else {
             right = right.child(
