@@ -52,6 +52,42 @@ if command -v desktop-file-validate >/dev/null; then
 fi
 # Rename instead of overwriting an executable that may still be running.
 mv -f "$staging_dir/sonora" "$bin_dir/sonora"
+# Install libonnxruntime.so alongside sonora so karaoke mode can load it at runtime.
+ort_so="${ORT_DYLIB_PATH:-}"
+if [[ -z "$ort_so" || ! -f "$ort_so" ]]; then
+  for candidate in "$target_dir/release/libonnxruntime.so" "$target_dir/ort-cache/libonnxruntime.so"; do
+    if [[ -f "$candidate" ]]; then
+      ort_so="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$ort_so" || ! -f "$ort_so" ]] && command -v curl >/dev/null; then
+  ort_version="${SONORA_ORT_VERSION:-1.22.0}"
+  case "$(uname -m)" in
+    x86_64) ort_slug="onnxruntime-linux-x64-${ort_version}" ;;
+    aarch64|arm64) ort_slug="onnxruntime-linux-aarch64-${ort_version}" ;;
+    *) ort_slug="" ;;
+  esac
+  if [[ -n "$ort_slug" ]]; then
+    mkdir -p "$target_dir/ort-cache"
+    ort_tgz="$target_dir/ort-cache/${ort_slug}.tgz"
+    if curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/${ort_slug}.tgz" -o "$ort_tgz"; then
+      tar -xzf "$ort_tgz" -C "$target_dir/ort-cache"
+      extracted="$target_dir/ort-cache/${ort_slug}/lib/libonnxruntime.so.${ort_version}"
+      if [[ -f "$extracted" ]]; then
+        cp "$extracted" "$target_dir/ort-cache/libonnxruntime.so"
+        ort_so="$target_dir/ort-cache/libonnxruntime.so"
+      fi
+    else
+      printf '%s\n' 'Warning: could not download libonnxruntime.so; karaoke mode will be unavailable until installed.' >&2
+    fi
+  fi
+fi
+if [[ -n "$ort_so" && -f "$ort_so" ]]; then
+  install -m 755 "$ort_so" "$staging_dir/libonnxruntime.so"
+  mv -f "$staging_dir/libonnxruntime.so" "$bin_dir/libonnxruntime.so"
+fi
 install -m 644 "$staging_dir/app.sonora.player.desktop" "$desktop_dir/app.sonora.player.desktop"
 if command -v update-desktop-database >/dev/null; then
   update-desktop-database "$desktop_dir"

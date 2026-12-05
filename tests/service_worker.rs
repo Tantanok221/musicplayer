@@ -13,6 +13,8 @@ mod device_sync;
 mod feedback;
 #[path = "service_worker/fixture.rs"]
 mod fixture;
+#[path = "service_worker/karaoke.rs"]
+mod karaoke;
 #[path = "service_worker/lifecycle.rs"]
 mod lifecycle;
 #[path = "service_worker/lyrics.rs"]
