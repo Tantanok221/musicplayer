@@ -44,6 +44,7 @@ mod devices;
 mod events;
 mod feedback;
 mod information;
+mod karaoke;
 mod library;
 mod navigation;
 mod navigator;
@@ -407,6 +408,8 @@ pub struct MusicApp {
     downloads: Arc<Vec<DownloadJob>>,
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
+    karaoke: karaoke::KaraokeUi,
+    karaoke_vocals: Entity<SliderState>,
     preferences: Preferences,
     volume_before_mute: Option<f32>,
     account: Option<Account>,
@@ -596,6 +599,13 @@ impl MusicApp {
                 .step(0.01)
                 .default_value(0.7)
         });
+        let karaoke_vocals = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.01)
+                .default_value(0.0)
+        });
         let view = cx.entity().downgrade();
         let mut subscriptions = vec![
             cx.observe_window_bounds(window, |app, window, cx| app.remember_window(window, cx)),
@@ -665,6 +675,15 @@ impl MusicApp {
                     app.control_volume(*value);
                 }
             }),
+            cx.subscribe_in(
+                &karaoke_vocals,
+                window,
+                |app, _, event: &SliderEvent, _, cx| {
+                    if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                        app.set_karaoke_vocal_gain(*value, cx);
+                    }
+                },
+            ),
         ];
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
@@ -726,6 +745,8 @@ impl MusicApp {
             downloads: Arc::default(),
             seek,
             volume,
+            karaoke: karaoke::KaraokeUi::default(),
+            karaoke_vocals,
             preferences: Preferences::default(),
             volume_before_mute: None,
             account: None,

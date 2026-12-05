@@ -15,6 +15,9 @@ trap 'rm -rf "$staging_dir"' EXIT
 app_path="$staging_dir/Sonora.app"
 mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 cp "target/$profile/sonora" "$app_path/Contents/MacOS/sonora"
+for dylib in target/$profile/libonnxruntime*.dylib(N); do
+  cp "$dylib" "$app_path/Contents/MacOS/"
+done
 if [[ ! -f assets/Sonora.icns ]]; then
   mkdir -p target/Sonora.iconset
   /usr/bin/swift scripts/icon.swift target/Sonora.iconset

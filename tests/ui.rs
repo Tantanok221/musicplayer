@@ -9,6 +9,8 @@ mod devices;
 mod downloads;
 #[path = "ui/explorer.rs"]
 mod explorer;
+#[path = "ui/karaoke.rs"]
+mod karaoke;
 #[path = "ui/layout.rs"]
 mod layout;
 #[path = "ui/lyrics.rs"]

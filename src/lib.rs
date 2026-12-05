@@ -9,6 +9,7 @@ pub mod discography;
 pub mod feedback;
 pub mod fingerprint;
 pub mod history;
+pub mod karaoke;
 pub mod lastfm;
 pub mod listenbrainz;
 pub mod listening;

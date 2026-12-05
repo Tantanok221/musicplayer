@@ -51,6 +51,10 @@ impl MusicApp {
                 self.volume.update(cx, |slider, cx| {
                     slider.set_value(self.preferences.volume, window, cx)
                 });
+                self.karaoke.sync_preferences(&self.preferences);
+                let vocal_gain = self.preferences.karaoke_vocal_gain.clamp(0.0, 1.0);
+                self.karaoke_vocals
+                    .update(cx, |slider, cx| slider.set_value(vocal_gain, window, cx));
                 self.restore_metadata_folder(window, cx);
                 let key = self.preferences.metadata.acoustid_key.clone();
                 self.acoustid_key
@@ -414,6 +418,9 @@ impl MusicApp {
                     self.feedback.failed(mutation);
                     self.error = Some(error);
                 }
+            }
+            Event::KaraokeStatus(status) => {
+                self.karaoke.on_status(status);
             }
         }
         cx.notify();

@@ -343,3 +343,355 @@ pub(crate) fn start_worker_player()
     });
     Ok((handle, received, thread))
 }
+
+/// Decoded audio track input for karaoke pipeline tests in `tests/player_queue.rs`.
+#[derive(Clone)]
+pub struct KaraokeTrackInput {
+    pub rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+/// Output captured from `BufferedAudio` for one track.
+#[derive(Clone, Debug)]
+pub struct RenderedTrack {
+    pub rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+    pub first_packet_had_vocals: bool,
+}
+
+/// Full result of rendering a queue through the karaoke pipeline and output stage.
+#[derive(Clone, Debug)]
+pub struct RenderedAudio {
+    pub tracks: Vec<RenderedTrack>,
+    pub events: Vec<crate::karaoke::KaraokeStatus>,
+}
+
+/// Test harness exercising the real `KaraokeWorker`, `VocalSlot`, `Packet` channel,
+/// `Clock`, and `BufferedAudio` output mixer with a caller-supplied `SeparatorFactory`.
+pub struct KaraokeHarness {
+    clock: Arc<super::Clock>,
+    worker: crate::karaoke::KaraokeWorker,
+    next_track_seq: u64,
+}
+
+impl KaraokeHarness {
+    pub fn new(factory: crate::karaoke::SeparatorFactory) -> Self {
+        let clock = Arc::new(super::Clock::default());
+        clock.volume.store(1.0f64.to_bits(), Ordering::Relaxed);
+        clock.playing.store(true, Ordering::Relaxed);
+        clock.epoch.store(1, Ordering::Release);
+        let status_tx = clock.karaoke_status_tx.clone();
+        let worker = crate::karaoke::KaraokeWorker::spawn(
+            factory,
+            clock.epoch.clone(),
+            Arc::new(move |status| {
+                let _ = status_tx.send(status);
+            }),
+        );
+        Self {
+            clock,
+            worker,
+            next_track_seq: 1,
+        }
+    }
+
+    pub fn set_karaoke(&self, enabled: bool) {
+        self.clock.karaoke_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.worker.reset();
+        }
+    }
+
+    pub fn set_vocal_gain(&self, gain: f32) {
+        self.clock
+            .vocal_gain
+            .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        self.clock.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Renders `tracks` sequentially through the karaoke pipeline and `BufferedAudio`.
+    /// When `pace` is `Some(per_packet)`, paces consumption to simulate real-time output.
+    pub fn render_tracks(
+        &mut self,
+        tracks: Vec<KaraokeTrackInput>,
+        pace: Option<Duration>,
+    ) -> RenderedAudio {
+        let epoch = self.clock.epoch.load(Ordering::Acquire);
+        let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Acquire);
+        // Drain any leftover status events before this run.
+        while self.clock.karaoke_status_rx.try_recv().is_ok() {}
+
+        let (tx, rx) = flume::unbounded();
+        let (changes, _) = flume::unbounded();
+        let mut first_slots: Vec<Option<Arc<crate::karaoke::VocalSlot>>> =
+            Vec::with_capacity(tracks.len());
+        let mut track_meta = Vec::with_capacity(tracks.len());
+
+        for (idx, track) in tracks.into_iter().enumerate() {
+            let track_seq = self.next_track_seq;
+            self.next_track_seq += 1;
+            let format = super::AudioFormat {
+                rate: track.rate.try_into().unwrap(),
+                channels: track.channels.try_into().unwrap(),
+            };
+            let chunk = format.chunk_size();
+            let total_samples = track.samples.len();
+            track_meta.push((track.rate, track.channels, format, chunk, total_samples));
+
+            let mut offset = 0;
+            let mut first = true;
+            let mut track_first_slot = None;
+            while offset < track.samples.len() {
+                let end = (offset + chunk).min(track.samples.len());
+                let slice = track.samples[offset..end].to_vec();
+                let slot = if karaoke_on {
+                    let s = crate::karaoke::VocalSlot::new();
+                    self.worker.submit_packet(
+                        epoch,
+                        track_seq,
+                        track.rate,
+                        track.channels,
+                        slice.clone(),
+                        s.clone(),
+                    );
+                    Some(s)
+                } else {
+                    None
+                };
+                if first {
+                    track_first_slot = slot.clone();
+                }
+                let _ = tx.send(super::Packet {
+                    listen: None,
+                    epoch,
+                    index: idx,
+                    position: first.then_some(0.0),
+                    format,
+                    samples: slice,
+                    vocals: slot,
+                    end: false,
+                });
+                offset = end;
+                first = false;
+            }
+            first_slots.push(track_first_slot);
+            if karaoke_on {
+                self.worker.end_track(epoch, track_seq);
+            }
+        }
+
+        let Some(&(_, _, first_format, _, _)) = track_meta.first() else {
+            return RenderedAudio {
+                tracks: Vec::new(),
+                events: Vec::new(),
+            };
+        };
+
+        let _ = tx.send(super::Packet {
+            listen: None,
+            epoch,
+            index: 0,
+            position: None,
+            format: first_format,
+            samples: vec![],
+            vocals: None,
+            end: true,
+        });
+
+        if pace.is_none() {
+            self.worker.wait_idle();
+        } else if karaoke_on && let Some(Some(first_slot)) = first_slots.first() {
+            // Wait briefly for the first window to be ready (initial Preparing pre-buffer).
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !first_slot.is_ready() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let mut source =
+            super::BufferedAudio::new(self.clock.clone(), rx, changes, first_format, None);
+        let mut rendered = Vec::with_capacity(track_meta.len());
+
+        for ((rate, channels, _format, chunk, total_samples), first_slot) in
+            track_meta.into_iter().zip(first_slots)
+        {
+            let first_packet_had_vocals = first_slot.as_ref().is_some_and(|s| s.is_ready());
+            let mut out = Vec::with_capacity(total_samples);
+            let mut since_pace = 0usize;
+            while out.len() < total_samples {
+                if let Some(s) = source.next()
+                    && !self.clock.buffering.load(Ordering::Relaxed)
+                {
+                    out.push(s);
+                    since_pace += 1;
+                    if let Some(delay) = pace
+                        && since_pace >= chunk
+                    {
+                        since_pace = 0;
+                        std::thread::sleep(delay);
+                    }
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            rendered.push(RenderedTrack {
+                rate,
+                channels,
+                samples: out,
+                first_packet_had_vocals,
+            });
+        }
+
+        self.worker.wait_idle();
+        let mut events = Vec::new();
+        while let Ok(ev) = self.clock.karaoke_status_rx.try_recv() {
+            events.push(ev);
+        }
+
+        RenderedAudio {
+            tracks: rendered,
+            events,
+        }
+    }
+
+    /// Starts rendering `track_a`, then mid-stream bumps the epoch and switches to `track_b`
+    /// (simulating seek or skip). Returns the samples captured after the epoch bump.
+    pub fn interrupt_and_render(
+        &mut self,
+        track_a: KaraokeTrackInput,
+        track_b: KaraokeTrackInput,
+        _interrupt_after_samples: usize,
+    ) -> RenderedTrack {
+        let epoch_a = self.clock.epoch.load(Ordering::Acquire);
+        let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Acquire);
+        let (tx, rx) = flume::unbounded();
+        let (changes, _) = flume::unbounded();
+
+        let format_a = super::AudioFormat {
+            rate: track_a.rate.try_into().unwrap(),
+            channels: track_a.channels.try_into().unwrap(),
+        };
+        let chunk_a = format_a.chunk_size();
+        let seq_a = self.next_track_seq;
+        self.next_track_seq += 1;
+        let mut offset = 0;
+        while offset < track_a.samples.len() {
+            let end = (offset + chunk_a).min(track_a.samples.len());
+            let slice = track_a.samples[offset..end].to_vec();
+            let slot = if karaoke_on {
+                let s = crate::karaoke::VocalSlot::new();
+                self.worker.submit_packet(
+                    epoch_a,
+                    seq_a,
+                    track_a.rate,
+                    track_a.channels,
+                    slice.clone(),
+                    s.clone(),
+                );
+                Some(s)
+            } else {
+                None
+            };
+            let _ = tx.send(super::Packet {
+                listen: None,
+                epoch: epoch_a,
+                index: 0,
+                position: (offset == 0).then_some(0.0),
+                format: format_a,
+                samples: slice,
+                vocals: slot,
+                end: false,
+            });
+            offset = end;
+        }
+        if karaoke_on {
+            self.worker.end_track(epoch_a, seq_a);
+        }
+
+        // Let the separator thread pick up window 0 of track_a so it is genuinely in-flight.
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Bump epoch (simulating seek/skip) and queue track_b on the same channel & worker.
+        let epoch_b = self.bump_epoch();
+        let format_b = super::AudioFormat {
+            rate: track_b.rate.try_into().unwrap(),
+            channels: track_b.channels.try_into().unwrap(),
+        };
+        let chunk_b = format_b.chunk_size();
+        let seq_b = self.next_track_seq;
+        self.next_track_seq += 1;
+        let total_b = track_b.samples.len();
+        let mut offset = 0;
+        let mut first_slot_b = None;
+        while offset < track_b.samples.len() {
+            let end = (offset + chunk_b).min(track_b.samples.len());
+            let slice = track_b.samples[offset..end].to_vec();
+            let slot = if karaoke_on {
+                let s = crate::karaoke::VocalSlot::new();
+                self.worker.submit_packet(
+                    epoch_b,
+                    seq_b,
+                    track_b.rate,
+                    track_b.channels,
+                    slice.clone(),
+                    s.clone(),
+                );
+                Some(s)
+            } else {
+                None
+            };
+            if offset == 0 {
+                first_slot_b = slot.clone();
+            }
+            let _ = tx.send(super::Packet {
+                listen: None,
+                epoch: epoch_b,
+                index: 0,
+                position: (offset == 0).then_some(0.0),
+                format: format_b,
+                samples: slice,
+                vocals: slot,
+                end: false,
+            });
+            offset = end;
+        }
+        if karaoke_on {
+            self.worker.end_track(epoch_b, seq_b);
+        }
+        let _ = tx.send(super::Packet {
+            listen: None,
+            epoch: epoch_b,
+            index: 0,
+            position: None,
+            format: format_b,
+            samples: vec![],
+            vocals: None,
+            end: true,
+        });
+
+        self.worker.wait_idle();
+        let first_packet_had_vocals = first_slot_b.as_ref().is_some_and(|s| s.is_ready());
+        let mut source = super::BufferedAudio::new(self.clock.clone(), rx, changes, format_b, None);
+        let mut out = Vec::with_capacity(total_b);
+        while out.len() < total_b {
+            if let Some(s) = source.next()
+                && !self.clock.buffering.load(Ordering::Relaxed)
+            {
+                out.push(s);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        RenderedTrack {
+            rate: track_b.rate,
+            channels: track_b.channels,
+            samples: out,
+            first_packet_had_vocals,
+        }
+    }
+}
