@@ -695,3 +695,203 @@ impl KaraokeHarness {
         }
     }
 }
+
+pub struct DecodeQueueKaraokeResult {
+    pub samples: Vec<f32>,
+    pub mid_track_events: Vec<crate::karaoke::KaraokeStatus>,
+    pub all_events: Vec<crate::karaoke::KaraokeStatus>,
+}
+
+/// Encodes interleaved stereo f32 PCM samples (in `[-1.0, 1.0]`) as a 16-bit PCM WAV byte buffer.
+fn encode_wav_i16(rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    let byte_rate = rate * u32::from(channels) * 2;
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    let block_align = channels * 2;
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// Exercises the REAL production `decode_queue` + `flume::bounded(96)` channel + `BufferedAudio`
+/// against a local HTTP WAV stream, with a separator whose window is longer than 96 packets.
+pub fn run_decode_queue_karaoke(
+    rate: u32,
+    channels: u16,
+    samples: &[f32],
+    factory: crate::karaoke::SeparatorFactory,
+) -> Result<DecodeQueueKaraokeResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let wav = Arc::new(encode_wav_i16(rate, channels, samples));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let addr = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let body = wav.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Ok::<_, anyhow::Error>(addr)
+    })?;
+
+    let account = crate::platform::Account {
+        url: format!("http://{addr}"),
+        username: "test".into(),
+    };
+    let server = crate::server::Server::new(account, "secret".into())?;
+
+    let duration_secs = samples.len() as f64 / (rate as f64 * f64::from(channels));
+    let track = Arc::new(crate::model::Track {
+        id: "t-karaoke-1".into(),
+        title: "Karaoke Test".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        track: Some(1),
+        duration: duration_secs,
+        suffix: "wav".into(),
+        size: Some(wav.len() as u64),
+        sampling_rate: Some(rate),
+        bit_depth: Some(16),
+        channel_count: Some(u32::from(channels)),
+        ..Default::default()
+    });
+
+    let clock = Arc::new(Clock::default());
+    clock.playing.store(true, Ordering::Release);
+    clock.karaoke_enabled.store(true, Ordering::Release);
+    clock.vocal_gain.store(0.0f32.to_bits(), Ordering::Release);
+    clock.volume.store(1.0f64.to_bits(), Ordering::Release);
+    let epoch = clock.epoch.load(Ordering::Acquire);
+
+    let status_tx = clock.karaoke_status_tx.clone();
+    let worker = crate::karaoke::KaraokeWorker::spawn(
+        factory,
+        clock.epoch.clone(),
+        Arc::new(move |status| {
+            let _ = status_tx.send(status);
+        }),
+    );
+
+    let (pcm_tx, pcm_rx) = flume::bounded(96);
+    let (err_tx, _err_rx) = flume::unbounded();
+    let (changes_tx, _changes_rx) = flume::unbounded();
+
+    let plan = super::Plan::shared(vec![track], crate::model::RepeatMode::Off);
+    let prefs = crate::model::Preferences {
+        karaoke: true,
+        karaoke_vocal_gain: 0.0,
+        ..Default::default()
+    };
+
+    let request = super::DecodeRequest {
+        listen_id: 1,
+        plan,
+        index: 0,
+        position: 0.0,
+        prefs,
+        server,
+        epoch,
+    };
+
+    let rt_handle = runtime.handle().clone();
+    let decode_clock = clock.clone();
+    let decode_worker = worker.clone();
+    let decoder_thread = std::thread::spawn(move || {
+        super::decode_queue(
+            request,
+            pcm_tx,
+            decode_clock,
+            err_tx,
+            rt_handle,
+            Some(decode_worker),
+        );
+    });
+
+    let format = super::AudioFormat {
+        rate: rate.try_into().unwrap(),
+        channels: channels.try_into().unwrap(),
+    };
+    let mut source = super::BufferedAudio::new(clock.clone(), pcm_rx, changes_tx, format, None);
+    let chunk = format.chunk_size();
+    let total_samples = samples.len();
+    // Mid-track checkpoint: 70% through the track (well before the final 2 seconds!).
+    let mid_checkpoint = (total_samples * 7) / 10;
+    let mut out = Vec::with_capacity(total_samples);
+    let mut mid_track_events = Vec::new();
+    let mut all_events = Vec::new();
+    let mut captured_mid = false;
+    let mut since_pace = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    while out.len() < total_samples {
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for decode_queue audio ({}/{})",
+            out.len(),
+            total_samples
+        );
+        if let Some(s) = source.next()
+            && !clock.buffering.load(Ordering::Relaxed)
+        {
+            out.push(s);
+            since_pace += 1;
+            while let Ok(ev) = clock.karaoke_status_rx.try_recv() {
+                all_events.push(ev);
+            }
+            if !captured_mid && out.len() >= mid_checkpoint {
+                mid_track_events = all_events.clone();
+                captured_mid = true;
+            }
+            if since_pace >= chunk {
+                since_pace = 0;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let _ = decoder_thread.join();
+    worker.wait_idle();
+    while let Ok(ev) = clock.karaoke_status_rx.try_recv() {
+        all_events.push(ev);
+    }
+
+    Ok(DecodeQueueKaraokeResult {
+        samples: out,
+        mid_track_events,
+        all_events,
+    })
+}

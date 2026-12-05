@@ -13,11 +13,41 @@ mkdir -p "$PWD/dist"
 staging_dir="$(mktemp -d "$PWD/dist/.sonora-bundle.XXXXXX")"
 trap 'rm -rf "$staging_dir"' EXIT
 app_path="$staging_dir/Sonora.app"
-mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
+mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Frameworks" "$app_path/Contents/Resources"
 cp "target/$profile/sonora" "$app_path/Contents/MacOS/sonora"
-for dylib in target/$profile/libonnxruntime*.dylib(N); do
-  cp "$dylib" "$app_path/Contents/MacOS/"
-done
+# Bundle libonnxruntime.dylib in Contents/Frameworks for runtime dynamic loading.
+# If absent locally, fetch the pinned official macOS arm64 release into target/ort-cache.
+ort_dylib="${ORT_DYLIB_PATH:-}"
+if [[ -z "$ort_dylib" || ! -f "$ort_dylib" ]]; then
+  for candidate in target/$profile/libonnxruntime.dylib(N) target/ort-cache/libonnxruntime.dylib(N); do
+    ort_dylib="$candidate"
+    break
+  done
+fi
+if [[ -z "$ort_dylib" || ! -f "$ort_dylib" ]] && command -v curl >/dev/null; then
+  ort_version="${SONORA_ORT_VERSION:-1.22.0}"
+  ort_arch="$(uname -m)"
+  if [[ "$ort_arch" == "arm64" ]]; then
+    ort_slug="onnxruntime-osx-arm64-${ort_version}"
+  else
+    ort_slug="onnxruntime-osx-x86_64-${ort_version}"
+  fi
+  mkdir -p target/ort-cache
+  ort_tgz="target/ort-cache/${ort_slug}.tgz"
+  if curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/${ort_slug}.tgz" -o "$ort_tgz"; then
+    tar -xzf "$ort_tgz" -C target/ort-cache
+    extracted="target/ort-cache/${ort_slug}/lib/libonnxruntime.${ort_version}.dylib"
+    if [[ -f "$extracted" ]]; then
+      cp "$extracted" target/ort-cache/libonnxruntime.dylib
+      ort_dylib="target/ort-cache/libonnxruntime.dylib"
+    fi
+  else
+    print -u2 'Warning: could not download libonnxruntime.dylib; karaoke mode will be unavailable in this bundle.'
+  fi
+fi
+if [[ -n "$ort_dylib" && -f "$ort_dylib" ]]; then
+  cp "$ort_dylib" "$app_path/Contents/Frameworks/libonnxruntime.dylib"
+fi
 if [[ ! -f assets/Sonora.icns ]]; then
   mkdir -p target/Sonora.iconset
   /usr/bin/swift scripts/icon.swift target/Sonora.iconset
@@ -55,7 +85,11 @@ fi
 if [[ -z "$identity" ]]; then
   print -u2 'No "Sonora Code Signing" certificate: signing ad hoc, so macOS asks for permissions again.'
 fi
+for dylib in "$app_path"/Contents/Frameworks/*.dylib(N); do
+  /usr/bin/codesign --force --sign "${identity:--}" "$dylib"
+done
 /usr/bin/codesign --force --sign "${identity:--}" "$app_path"
+/usr/bin/codesign --verify --deep --strict "$app_path"
 destination="$PWD/dist/Sonora.app"
 # Replace the bundle without overwriting the running executable's inode.
 if [[ -d "$destination" ]]; then

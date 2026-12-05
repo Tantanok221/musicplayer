@@ -1469,4 +1469,69 @@ mod karaoke_pipeline {
             result.events
         );
     }
+
+    #[test]
+    fn karaoke_decode_queue_reaches_active_mid_track_with_large_segment() {
+        // 20 seconds of 44.1 kHz stereo audio with the real HTDemucs 7.8 s (343,980-frame) window.
+        // flume::bounded(96) holds only ~2.2 s at 44.1 kHz, so without lookahead the decoder blocks
+        // well short of a full window + hop ahead of playback, leaving steady-state packets without
+        // vocals (never staying Active through the middle of the track).
+        let rate = 44_100u32;
+        let frames = rate as usize * 20;
+        let seg = sonora::karaoke::DEFAULT_SEGMENT_LEN;
+        let track = stereo_sine(rate, frames, 440.0, 660.0);
+        let c = Arc::new(AtomicUsize::new(0));
+        let factory: SeparatorFactory = Arc::new(move || {
+            Ok(Box::new(FakeSeparator {
+                segment_len: seg,
+                calls: c.clone(),
+                delay_fn: Box::new(|_| Duration::ZERO),
+                fail_on_call: None,
+            }))
+        });
+
+        let result = sonora::playback::test_support::run_decode_queue_karaoke(
+            rate,
+            2,
+            &track.samples,
+            factory,
+        )
+        .expect("decode_queue karaoke run");
+
+        assert!(
+            result
+                .mid_track_events
+                .iter()
+                .any(|e| matches!(e, KaraokeStatus::Active)),
+            "status must reach Active in the middle of the track with HTDemucs segment ({seg} frames); mid_track_events={:?}, all_events={:?}",
+            result.mid_track_events,
+            result.all_events,
+        );
+        assert!(
+            !result
+                .mid_track_events
+                .iter()
+                .any(|e| matches!(e, KaraokeStatus::Paused)),
+            "instant separator must not underrun (Paused) mid-track; mid_track_events={:?}, all_events={:?}",
+            result.mid_track_events,
+            result.all_events,
+        );
+
+        // Verify vocals were actually subtracted throughout steady-state middle of the track (6s..14s).
+        for sec in [7usize, 9, 11, 13] {
+            let start = rate as usize * sec * 2;
+            let end = start + rate as usize * 2;
+            let mut max_diff = 0.0f32;
+            for (&orig, &out) in track.samples[start..end]
+                .iter()
+                .zip(result.samples[start..end].iter())
+            {
+                max_diff = max_diff.max((orig - out).abs());
+            }
+            assert!(
+                max_diff > 0.05,
+                "second {sec} should have vocals subtracted in steady state (max_diff={max_diff})"
+            );
+        }
+    }
 }

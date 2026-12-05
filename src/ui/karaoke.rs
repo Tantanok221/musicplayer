@@ -47,6 +47,18 @@ impl KaraokeUi {
         self.status = status;
     }
 
+    pub(crate) fn retry(&mut self) -> bool {
+        if !self.enabled || !matches!(self.status, KaraokeStatus::Unavailable(_)) {
+            return false;
+        }
+        self.status = KaraokeStatus::Preparing;
+        true
+    }
+
+    pub(crate) fn retry_visible(&self) -> bool {
+        self.enabled && matches!(self.status, KaraokeStatus::Unavailable(_))
+    }
+
     pub(crate) fn slider_visible(&self) -> bool {
         self.enabled
     }
@@ -85,13 +97,28 @@ impl MusicApp {
         cx.notify();
     }
 
-    pub(super) fn set_karaoke_vocal_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
+    pub(super) fn preview_karaoke_vocal_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
         if (self.preferences.karaoke_vocal_gain - gain).abs() < 0.005 {
             return;
         }
         self.karaoke.set_vocal_gain(gain, &mut self.preferences);
+        self.service.player.send(PlayerCommand::KaraokeVocalGain(
+            self.preferences.karaoke_vocal_gain,
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn commit_karaoke_vocal_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
+        self.karaoke.set_vocal_gain(gain, &mut self.preferences);
         self.save_preferences();
         cx.notify();
+    }
+
+    pub(super) fn retry_karaoke(&mut self, cx: &mut Context<Self>) {
+        if self.karaoke.retry() {
+            self.service.send(Command::RetryKaraoke);
+            cx.notify();
+        }
     }
 
     /// Karaoke toggle, vocal-level slider, and status indicator for Now Playing.
@@ -162,7 +189,7 @@ impl MusicApp {
                 KaraokeStatus::Unavailable(_) | KaraokeStatus::Paused => colors.accent,
                 _ => colors.muted,
             };
-            container = container.child(
+            let mut status_row = div().flex().items_center().flex_wrap().gap_2().child(
                 div()
                     .id("karaoke-status")
                     .test_support()
@@ -172,6 +199,26 @@ impl MusicApp {
                     .text_color(tone)
                     .child(label),
             );
+            if self.karaoke.retry_visible() && !remote {
+                status_row = status_row.child(
+                    div()
+                        .id("karaoke-retry")
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label("Retry")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(colors.line)
+                        .text_size(px(11.))
+                        .text_color(colors.text)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| app.retry_karaoke(cx)))
+                        .child("Retry"),
+                );
+            }
+            container = container.child(status_row);
         }
 
         container.into_any_element()

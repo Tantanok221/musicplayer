@@ -138,6 +138,8 @@ pub enum PlayerCommand {
     KaraokeModel(Option<std::path::PathBuf>),
     /// Reports download/availability status from the service worker so snapshots stay in sync.
     KaraokeStatus(crate::karaoke::KaraokeStatus),
+    /// Live vocal gain preview while dragging the slider (persisted on release).
+    KaraokeVocalGain(f32),
     Retry,
     ClearError,
     Shutdown,
@@ -472,7 +474,18 @@ impl Iterator for BufferedAudio {
                 self.clock.active.store(packet.index, Ordering::Release);
                 self.clock.tap.set_rate(self.format.rate.get());
                 let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Relaxed);
-                let vocals = packet.vocals.as_ref().and_then(|slot| slot.try_take());
+                let vocals = match packet.vocals.as_ref() {
+                    Some(slot) => match slot.try_take() {
+                        Some(v) => Some(v),
+                        None => {
+                            if karaoke_on {
+                                slot.mark_expired();
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 if let Some(status) = self.karaoke.on_packet(karaoke_on, vocals.is_some()) {
                     let _ = self.clock.karaoke_status_tx.send(status);
                 }
@@ -486,6 +499,21 @@ impl Iterator for BufferedAudio {
         if let Some(packet) = &self.packet
             && let Some(sample) = packet.samples.get(self.offset)
         {
+            let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Relaxed);
+            if karaoke_on && self.packet_vocals.is_some() && self.pending.is_none() {
+                self.pending = self.rx.try_recv().ok();
+            }
+            let fade_out_samples = if karaoke_on
+                && self.packet_vocals.is_some()
+                && self.pending.as_ref().is_some_and(|next| {
+                    next.epoch == epoch
+                        && !next.end
+                        && next.vocals.as_ref().is_some_and(|s| !s.is_ready())
+                }) {
+                Some(packet.samples.len().saturating_sub(self.offset))
+            } else {
+                None
+            };
             let vocal = self
                 .packet_vocals
                 .as_ref()
@@ -493,13 +521,13 @@ impl Iterator for BufferedAudio {
             self.offset += 1;
             self.clock.samples.fetch_add(1, Ordering::Relaxed);
             self.clock.buffering.store(false, Ordering::Relaxed);
-            let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Relaxed);
             let vocal_gain = f32::from_bits(self.clock.vocal_gain.load(Ordering::Relaxed));
-            let mixed = self.karaoke.mix_sample(
+            let mixed = self.karaoke.mix_sample_with_fade(
                 *sample,
                 vocal,
                 karaoke_on,
                 vocal_gain,
+                fade_out_samples,
                 self.format.rate.get(),
                 self.format.channels.get(),
             );
@@ -621,6 +649,78 @@ fn send_packet(tx: &Sender<Packet>, mut packet: Packet, clock: &Clock) -> bool {
             Err(flume::SendTimeoutError::Timeout(value)) => packet = value,
             Err(_) => return false,
         }
+    }
+}
+
+/// Target lookahead ahead of `bounded(96)` when karaoke is enabled: covers one
+/// HTDemucs 7.8 s window plus one ~5.85 s hop plus inference headroom so steady-state
+/// packets always have separated vocals ready before playback reaches them.
+const KARAOKE_LOOKAHEAD_SECS: usize = 16;
+
+#[derive(Default)]
+struct KaraokeLookahead {
+    queue: std::collections::VecDeque<(Packet, usize)>,
+    buffered_frames: usize,
+}
+
+impl KaraokeLookahead {
+    fn drain_ready(&mut self, tx: &Sender<Packet>, clock: &Clock, epoch: u64) -> bool {
+        while let Some((packet, frames)) = self.queue.pop_front() {
+            if clock.epoch.load(Ordering::Acquire) != epoch {
+                return false;
+            }
+            match tx.try_send(packet) {
+                Ok(()) => {
+                    self.buffered_frames = self.buffered_frames.saturating_sub(frames);
+                }
+                Err(flume::TrySendError::Full(packet)) => {
+                    self.queue.push_front((packet, frames));
+                    return true;
+                }
+                Err(flume::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
+    }
+
+    fn push(
+        &mut self,
+        packet: Packet,
+        tx: &Sender<Packet>,
+        clock: &Clock,
+        epoch: u64,
+        target_frames: usize,
+    ) -> bool {
+        if target_frames == 0 && self.queue.is_empty() {
+            return send_packet(tx, packet, clock);
+        }
+        let channels = usize::from(packet.format.channels.get()).max(1);
+        let frames = packet.samples.len() / channels;
+        self.buffered_frames += frames;
+        self.queue.push_back((packet, frames));
+        if !self.drain_ready(tx, clock, epoch) {
+            return false;
+        }
+        while self.buffered_frames > target_frames {
+            let Some((front, front_frames)) = self.queue.pop_front() else {
+                break;
+            };
+            self.buffered_frames = self.buffered_frames.saturating_sub(front_frames);
+            if !send_packet(tx, front, clock) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn flush_all(&mut self, tx: &Sender<Packet>, clock: &Clock) -> bool {
+        while let Some((front, front_frames)) = self.queue.pop_front() {
+            self.buffered_frames = self.buffered_frames.saturating_sub(front_frames);
+            if !send_packet(tx, front, clock) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -746,6 +846,7 @@ fn decode_queue(
     } = request;
     // Start the next HTTP buffer while the current decoder still has queued PCM.
     let mut prefetched = Prefetch(None);
+    let mut lookahead = KaraokeLookahead::default();
     let mut final_format = None;
     let mut current = {
         let mut plan = plan.lock().unwrap();
@@ -839,9 +940,8 @@ fn decode_queue(
                 }
                 break;
             }
-            let vocals = if clock.karaoke_enabled.load(Ordering::Relaxed)
-                && let Some(worker) = karaoke.as_ref()
-            {
+            let karaoke_on = clock.karaoke_enabled.load(Ordering::Relaxed) && karaoke.is_some();
+            let vocals = if karaoke_on && let Some(worker) = karaoke.as_ref() {
                 let slot = crate::karaoke::VocalSlot::new();
                 worker.submit_packet(
                     epoch,
@@ -856,8 +956,12 @@ fn decode_queue(
             } else {
                 None
             };
-            if !send_packet(
-                &tx,
+            let target_frames = if karaoke_on {
+                format.rate.get() as usize * KARAOKE_LOOKAHEAD_SECS
+            } else {
+                0
+            };
+            if !lookahead.push(
                 Packet {
                     listen: Some(listen.clone()),
                     epoch,
@@ -868,7 +972,10 @@ fn decode_queue(
                     vocals,
                     end: false,
                 },
+                &tx,
                 &clock,
+                epoch,
+                target_frames,
             ) {
                 return;
             }
@@ -899,6 +1006,9 @@ fn decode_queue(
             index = next;
             current = Some(track);
         }
+    }
+    if !lookahead.flush_all(&tx, &clock) {
+        return;
     }
     if let Some(format) = final_format {
         send_packet(
@@ -1496,13 +1606,15 @@ fn run(
                 PlayerCommand::KaraokeModel(path) => {
                     karaoke_worker = path.map(|model_path| {
                         let status_tx = clock.karaoke_status_tx.clone();
-                        crate::karaoke::KaraokeWorker::spawn(
+                        let worker = crate::karaoke::KaraokeWorker::spawn(
                             crate::karaoke::OrtVocalSeparator::factory(model_path),
                             clock.epoch.clone(),
                             Arc::new(move |status| {
                                 let _ = status_tx.send(status);
                             }),
-                        )
+                        );
+                        worker.preload();
+                        worker
                     });
                     if prefs.karaoke && karaoke_worker.is_some() {
                         karaoke_status = crate::karaoke::KaraokeStatus::Preparing;
@@ -1518,6 +1630,12 @@ fn run(
                         karaoke_status = status.clone();
                         let _ = events.send(PlayerEvent::KaraokeStatus(status));
                     }
+                }
+                PlayerCommand::KaraokeVocalGain(gain) => {
+                    prefs.karaoke_vocal_gain = gain.clamp(0.0, 1.0);
+                    clock
+                        .vocal_gain
+                        .store(prefs.karaoke_vocal_gain.to_bits(), Ordering::Relaxed);
                 }
                 PlayerCommand::ClearError => {
                     error = None;

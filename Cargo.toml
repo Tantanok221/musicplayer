@@ -63,7 +63,8 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # renamex_np, to exchange the installed and updated app bundles atomically.
 libc = "0.2"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "coreml"] }
+# Dynamically load libonnxruntime.dylib so a missing runtime only disables karaoke instead of preventing launch.
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "coreml"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # Dynamically load libonnxruntime.so on Linux so binaries stay portable across glibc/libstdc++ versions.

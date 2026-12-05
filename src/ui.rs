@@ -678,10 +678,14 @@ impl MusicApp {
             cx.subscribe_in(
                 &karaoke_vocals,
                 window,
-                |app, _, event: &SliderEvent, _, cx| {
-                    if let SliderEvent::Change(SliderValue::Single(value)) = event {
-                        app.set_karaoke_vocal_gain(*value, cx);
+                |app, _, event: &SliderEvent, _, cx| match event {
+                    SliderEvent::Change(SliderValue::Single(value)) => {
+                        app.preview_karaoke_vocal_gain(*value, cx);
                     }
+                    SliderEvent::Release(SliderValue::Single(value)) => {
+                        app.commit_karaoke_vocal_gain(*value, cx);
+                    }
+                    _ => {}
                 },
             ),
         ];

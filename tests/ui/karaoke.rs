@@ -117,6 +117,22 @@ fn karaoke_toggle_slider_and_status_lifecycle_in_now_playing(cx: &mut TestAppCon
             window.find("karaoke-status").label(),
             Some("Karaoke unavailable: checksum mismatch")
         );
+        assert!(window.find("karaoke-retry").visible());
+    })
+    .unwrap();
+
+    // Clicking Retry transitions back to Preparing and dispatches RetryKaraoke.
+    fixture.expect("RetryKaraoke", |cmd, _| {
+        assert!(matches!(cmd, sonora::service::Command::RetryKaraoke));
+        vec![]
+    });
+    fixture.click(window, "karaoke-retry", cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("karaoke-status").label(),
+            Some("Preparing karaoke…")
+        );
+        assert!(window.try_find("karaoke-retry").is_none());
     })
     .unwrap();
 

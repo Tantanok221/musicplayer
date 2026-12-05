@@ -60,6 +60,7 @@ pub enum KaraokeStatus {
 #[derive(Debug, Default)]
 pub struct VocalSlot {
     ready: AtomicBool,
+    expired: AtomicBool,
     data: Mutex<Option<Vec<f32>>>,
 }
 
@@ -77,6 +78,16 @@ impl VocalSlot {
 
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    /// Marks this packet as already played without vocals so the separator worker
+    /// can drop it and jump ahead to the live playhead + lookahead.
+    pub fn mark_expired(&self) {
+        self.expired.store(true, Ordering::Release);
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::Acquire)
     }
 
     pub fn try_take(&self) -> Option<Vec<f32>> {
@@ -483,6 +494,7 @@ impl TrackPipeline {
 }
 
 enum WorkerMsg {
+    Preload,
     Packet {
         epoch: u64,
         track_seq: u64,
@@ -517,6 +529,12 @@ impl KaraokeWorker {
             .spawn(move || worker_loop(rx, factory, epoch, on_status))
             .expect("spawn sonora-karaoke thread");
         Self { tx }
+    }
+
+    /// Eagerly loads the separator model on the worker thread so the first audio
+    /// packets do not pile up behind model loading / CoreML graph compilation.
+    pub fn preload(&self) {
+        let _ = self.tx.send(WorkerMsg::Preload);
     }
 
     pub fn submit_packet(
@@ -567,6 +585,18 @@ fn worker_loop(
 
     while let Ok(msg) = rx.recv() {
         match msg {
+            WorkerMsg::Preload => {
+                if separator.is_none() && !failed {
+                    match factory() {
+                        Ok(sep) => separator = Some(sep),
+                        Err(err) => {
+                            failed = true;
+                            pipeline = None;
+                            on_status(KaraokeStatus::Unavailable(err.to_string()));
+                        }
+                    }
+                }
+            }
             WorkerMsg::Reset => {
                 pipeline = None;
                 failed = false;
@@ -583,6 +613,12 @@ fn worker_loop(
                 slot,
             } => {
                 if failed || current_epoch.load(Ordering::Acquire) != epoch {
+                    continue;
+                }
+                if slot.is_expired() {
+                    // Already played without vocals: drop and reset the in-flight window
+                    // so we jump ahead to unplayed packets instead of falling further behind.
+                    pipeline = None;
                     continue;
                 }
                 if separator.is_none() {
@@ -710,7 +746,25 @@ impl KaraokeMixer {
         rate: u32,
         channels: u16,
     ) -> f32 {
-        let target_sub = if enabled && vocal.is_some() {
+        self.mix_sample_with_fade(original, vocal, enabled, vocal_gain, None, rate, channels)
+    }
+
+    /// Like [`Self::mix_sample`], but when `fade_out_samples` is `Some(remaining)` (the next
+    /// packet's vocals are not ready yet), begins ramping `current_sub` smoothly down to `0.0`
+    /// while vocal samples are still available so the fallback has no audible step/click.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_sample_with_fade(
+        &mut self,
+        original: f32,
+        vocal: Option<f32>,
+        enabled: bool,
+        vocal_gain: f32,
+        fade_out_samples: Option<usize>,
+        rate: u32,
+        channels: u16,
+    ) -> f32 {
+        let target_sub = if enabled && vocal.is_some() && fade_out_samples.is_none() {
             (1.0 - vocal_gain).clamp(0.0, 1.0)
         } else {
             0.0
@@ -719,7 +773,13 @@ impl KaraokeMixer {
             return original;
         }
         let samples_per_ramp = (RAMP_SECONDS * rate as f32 * f32::from(channels.max(1))).max(1.0);
-        let step = 1.0 / samples_per_ramp;
+        let base_step = 1.0 / samples_per_ramp;
+        let step = match fade_out_samples {
+            Some(remaining) if self.current_sub > 0.0 => {
+                base_step.max(self.current_sub / remaining.max(1) as f32)
+            }
+            _ => base_step,
+        };
         if self.current_sub < target_sub {
             self.current_sub = (self.current_sub + step).min(target_sub);
         } else if self.current_sub > target_sub {
@@ -893,22 +953,41 @@ pub async fn ensure_model(
     Ok(final_path)
 }
 
-#[cfg(not(target_os = "macos"))]
 fn resolve_ort_dylib() -> PathBuf {
     if let Ok(path) = std::env::var("ORT_DYLIB_PATH")
         && !path.is_empty()
     {
         return PathBuf::from(path);
     }
+    #[cfg(target_os = "macos")]
+    const LIB_NAME: &str = "libonnxruntime.dylib";
+    #[cfg(not(target_os = "macos"))]
+    const LIB_NAME: &str = "libonnxruntime.so";
+
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("libonnxruntime.so");
+        #[cfg(target_os = "macos")]
+        {
+            // Inside Sonora.app/Contents/MacOS/sonora -> ../Frameworks/libonnxruntime.dylib
+            let framework = dir.join("../Frameworks").join(LIB_NAME);
+            if framework.exists() {
+                return framework;
+            }
+        }
+        let sibling = dir.join(LIB_NAME);
         if sibling.exists() {
             return sibling;
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let lib_dir = dir.join("../lib").join(LIB_NAME);
+            if lib_dir.exists() {
+                return lib_dir;
+            }
+        }
     }
-    PathBuf::from("libonnxruntime.so")
+    PathBuf::from(LIB_NAME)
 }
 
 /// Real ONNX Runtime vocal separator backed by HTDemucs (`htdemucs_ft_vocals.onnx`).
@@ -919,22 +998,12 @@ pub struct OrtVocalSeparator {
 
 impl OrtVocalSeparator {
     pub fn load(model_path: &Path) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        let env = ort::init()
+        let dylib = resolve_ort_dylib();
+        let env = ort::init_from(&dylib)
+            .map_err(|e| anyhow::anyhow!("load ONNX Runtime library ({}): {e}", dylib.display()))?
             .with_name("sonora-karaoke")
             .build()
             .map_err(|e| anyhow::anyhow!("create ONNX Runtime environment: {e}"))?;
-        #[cfg(not(target_os = "macos"))]
-        let env = {
-            let dylib = resolve_ort_dylib();
-            ort::init_from(&dylib)
-                .map_err(|e| {
-                    anyhow::anyhow!("load ONNX Runtime library ({}): {e}", dylib.display())
-                })?
-                .with_name("sonora-karaoke")
-                .build()
-                .map_err(|e| anyhow::anyhow!("create ONNX Runtime environment: {e}"))?
-        };
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut builder = ort::session::Session::builder(&env)
             .map_err(|e| anyhow::anyhow!("create ONNX Runtime session builder: {e}"))?;
@@ -1033,5 +1102,127 @@ impl VocalSeparator for OrtVocalSeparator {
             interleaved.push(right[i] * std + mean);
         }
         Ok(interleaved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSep {
+        seg: usize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl VocalSeparator for CountingSep {
+        fn segment_len(&self) -> usize {
+            self.seg
+        }
+
+        fn vocals(&mut self, stereo_44k: &[f32]) -> Result<Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(stereo_44k.iter().map(|&s| s * 0.5).collect())
+        }
+    }
+
+    #[test]
+    fn worker_drops_already_played_packets_and_catches_up() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let factory: SeparatorFactory = Arc::new(move || {
+            Ok(Box::new(CountingSep {
+                seg: 1024,
+                calls: c.clone(),
+            }))
+        });
+        let epoch = Arc::new(AtomicU64::new(1));
+        let worker = KaraokeWorker::spawn(factory, epoch, Arc::new(|_| {}));
+
+        // Submit 4 packets marked already-played (expired) — worker must skip them without inference.
+        for _ in 0..4 {
+            let slot = VocalSlot::new();
+            slot.mark_expired();
+            worker.submit_packet(1, 1, 44_100, 2, vec![0.5; 2048], slot);
+        }
+        worker.wait_idle();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "expired packets must be dropped without running separator"
+        );
+
+        // Now submit fresh unplayed packets and verify separation recovers immediately.
+        let fresh_slot = VocalSlot::new();
+        worker.submit_packet(1, 1, 44_100, 2, vec![0.5; 2048], fresh_slot.clone());
+        worker.end_track(1, 1);
+        worker.wait_idle();
+        assert!(
+            fresh_slot.is_ready(),
+            "fresh unplayed packet must be separated after dropping expired backlog"
+        );
+        assert!(calls.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn mixer_pre_gap_fade_reaches_original_smoothly_without_step() {
+        let mut mixer = KaraokeMixer::new();
+        let rate = 44_100;
+        let channels = 2;
+        // Ramp into full subtraction (current_sub -> 1.0) first.
+        for _ in 0..40_000 {
+            mixer.mix_sample(1.0, Some(0.8), true, 0.0, rate, channels);
+        }
+        // Now simulate a 2048-sample packet whose next packet is missing vocals.
+        let total = 2048usize;
+        let mut prev = mixer.mix_sample(1.0, Some(0.8), true, 0.0, rate, channels);
+        let mut max_step = 0.0f32;
+        for i in 0..total {
+            let remaining = total - i;
+            let cur = mixer.mix_sample_with_fade(
+                1.0,
+                Some(0.8),
+                true,
+                0.0,
+                Some(remaining),
+                rate,
+                channels,
+            );
+            max_step = max_step.max((cur - prev).abs());
+            prev = cur;
+        }
+        // First sample of the missing-vocals packet returns original (1.0).
+        let next_packet_sample = mixer.mix_sample(1.0, None, true, 0.0, rate, channels);
+        let boundary_jump = (next_packet_sample - prev).abs();
+        assert!(
+            max_step < 0.01,
+            "pre-gap ramp should be smooth per sample, got max_step={max_step}"
+        );
+        assert!(
+            boundary_jump < 0.01,
+            "transition into missing-vocals packet must not click, got boundary_jump={boundary_jump}"
+        );
+    }
+
+    #[test]
+    fn worker_preload_initializes_separator_before_first_packet() {
+        let loaded = Arc::new(AtomicUsize::new(0));
+        let l = loaded.clone();
+        let factory: SeparatorFactory = Arc::new(move || {
+            l.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(CountingSep {
+                seg: 1024,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }))
+        });
+        let epoch = Arc::new(AtomicU64::new(1));
+        let worker = KaraokeWorker::spawn(factory, epoch, Arc::new(|_| {}));
+        worker.preload();
+        worker.wait_idle();
+        assert_eq!(
+            loaded.load(Ordering::Relaxed),
+            1,
+            "preload() must initialize separator before any packets arrive"
+        );
     }
 }

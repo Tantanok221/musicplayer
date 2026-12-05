@@ -86,6 +86,7 @@ impl Mutation {
 }
 #[derive(Clone)]
 pub enum Command {
+    RetryKaraoke,
     CancelSmartPlaylist,
     LoadSmartRules(String),
     SaveSmartPlaylist {
@@ -726,13 +727,39 @@ fn persist_preferences(catalog: &Catalog, player: &PlayerHandle, prefs: Preferen
     Ok(())
 }
 
-#[derive(Default)]
 struct KaraokeDownloader {
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    model_loaded: bool,
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
+    model_loaded: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for KaraokeDownloader {
+    fn default() -> Self {
+        Self {
+            cancel: None,
+            in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            model_loaded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 impl KaraokeDownloader {
+    fn retry(
+        &mut self,
+        paths: &Paths,
+        runtime: &tokio::runtime::Handle,
+        player: &PlayerHandle,
+        events: &Sender<Event>,
+    ) {
+        use std::sync::atomic::Ordering;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.in_flight.store(false, Ordering::Release);
+        self.model_loaded.store(false, Ordering::Release);
+        self.sync(true, paths, runtime, player, events);
+    }
+
     fn sync(
         &mut self,
         enabled: bool,
@@ -746,36 +773,40 @@ impl KaraokeDownloader {
             if let Some(cancel) = self.cancel.take() {
                 cancel.store(true, Ordering::Release);
             }
+            self.in_flight.store(false, Ordering::Release);
             let _ = events.send(Event::KaraokeStatus(crate::karaoke::KaraokeStatus::Off));
             return;
         }
-        if self.model_loaded || self.cancel.is_some() {
+        if self.model_loaded.load(Ordering::Acquire) || self.in_flight.load(Ordering::Acquire) {
             return;
         }
         let models_dir = paths.cache.join("models");
         let spec = crate::karaoke::pinned_model();
-        let cached = crate::karaoke::model_cache_path(&models_dir, &spec);
-        if cached.is_file() && cached.metadata().is_ok_and(|m| m.len() > 0) {
-            self.model_loaded = true;
-            player.send(PlayerCommand::KaraokeModel(Some(cached)));
-            return;
-        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
-        let status = crate::karaoke::KaraokeStatus::Downloading {
-            downloaded: 0,
-            total: spec.size_bytes,
+        self.in_flight.store(true, Ordering::Release);
+        let initial = if crate::karaoke::model_cache_path(&models_dir, &spec).is_file() {
+            crate::karaoke::KaraokeStatus::Preparing
+        } else {
+            crate::karaoke::KaraokeStatus::Downloading {
+                downloaded: 0,
+                total: spec.size_bytes,
+            }
         };
-        let _ = events.send(Event::KaraokeStatus(status.clone()));
-        player.send(PlayerCommand::KaraokeStatus(status));
+        let _ = events.send(Event::KaraokeStatus(initial.clone()));
+        player.send(PlayerCommand::KaraokeStatus(initial));
 
         let player = player.clone();
         let events = events.clone();
+        let in_flight = self.in_flight.clone();
+        let model_loaded = self.model_loaded.clone();
         runtime.spawn(async move {
             let client = reqwest::Client::new();
             let last_reported = Arc::new(AtomicU64::new(0));
             let ev_progress = events.clone();
             let pl_progress = player.clone();
+            // Always go through ensure_model so cached files are SHA-256 verified and
+            // truncated/corrupt files are deleted and re-downloaded automatically.
             let res = crate::karaoke::ensure_model(
                 &client,
                 &models_dir,
@@ -783,7 +814,8 @@ impl KaraokeDownloader {
                 cancel.clone(),
                 move |downloaded, total| {
                     let prev = last_reported.load(Ordering::Relaxed);
-                    if downloaded.saturating_sub(prev) >= 256 * 1024
+                    if prev == 0
+                        || downloaded.saturating_sub(prev) >= 256 * 1024
                         || total.is_some_and(|t| downloaded >= t)
                     {
                         last_reported.store(downloaded, Ordering::Relaxed);
@@ -794,8 +826,10 @@ impl KaraokeDownloader {
                 },
             )
             .await;
+            in_flight.store(false, Ordering::Release);
             match res {
                 Ok(path) => {
+                    model_loaded.store(true, Ordering::Release);
                     player.send(PlayerCommand::KaraokeModel(Some(path)));
                 }
                 Err(err) => {
@@ -1543,6 +1577,9 @@ fn run(
         );
         let result: Result<()> = (|| {
             match command {
+                Command::RetryKaraoke => {
+                    karaoke_download.retry(&paths, &runtime, &player, &events);
+                }
                 Command::CancelSmartPlaylist => native_editor.reset(),
                 Command::LoadSmartRules(id) => {
                     native::Editor::require_server(server.as_ref())?;
