@@ -1354,8 +1354,8 @@ mod karaoke_pipeline {
     #[test]
     fn karaoke_slow_separator_triggers_underrun_fallback_and_recovers() {
         let seg = 4_096;
-        // 2 seconds of audio at 44.1 kHz
-        let track = stereo_sine(44_100, 88_200, 440.0, 660.0);
+        // 4 seconds of audio at 44.1 kHz (~172 packets of 1024 frames).
+        let track = stereo_sine(44_100, 176_400, 440.0, 660.0);
         let c = Arc::new(AtomicUsize::new(0));
         let factory: SeparatorFactory = Arc::new(move || {
             Ok(Box::new(FakeSeparator {
@@ -1363,10 +1363,10 @@ mod karaoke_pipeline {
                 calls: c.clone(),
                 delay_fn: Box::new(|call| {
                     // Window 0..1 are fast so karaoke becomes Active; window 2 stalls long
-                    // enough for playback to overtake it (Paused); subsequent windows are fast
-                    // so karaoke recovers (Active) before the track finishes.
+                    // enough for playback to overtake it (Paused) even with macOS timer slack;
+                    // subsequent windows are fast so karaoke recovers (Active) before track end.
                     if call == 2 {
-                        Duration::from_millis(60)
+                        Duration::from_millis(250)
                     } else {
                         Duration::ZERO
                     }
@@ -1377,7 +1377,7 @@ mod karaoke_pipeline {
         let mut harness = KaraokeHarness::new(factory);
         harness.set_karaoke(true);
         harness.set_vocal_gain(0.0);
-        let result = harness.render_tracks(vec![track.clone()], Some(Duration::from_millis(4)));
+        let result = harness.render_tracks(vec![track.clone()], Some(Duration::from_millis(3)));
 
         assert_eq!(result.tracks[0].samples.len(), track.samples.len());
         let saw_paused = result
