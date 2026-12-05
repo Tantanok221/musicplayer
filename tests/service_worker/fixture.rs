@@ -260,6 +260,12 @@ pub struct Library {
     /// How many MusicBrainz searches and discography pages answer 503 "busy"
     /// before the next succeeds.
     pub musicbrainz_busy: usize,
+    /// Wikidata's other spellings for artist names; others are unknown.
+    pub wikidata_names: Vec<(&'static str, Vec<&'static str>)>,
+    /// VocaDB's other spellings for artist names; others are unknown.
+    pub vocadb_names: Vec<(&'static str, Vec<&'static str>)>,
+    /// How many VocaDB lookups answer 503 before the next succeeds.
+    pub vocadb_busy: usize,
     /// The `structuredLyrics` versions getLyricsBySongId answers with.
     pub structured_lyrics: Value,
     /// The text getLyrics answers with for any artist and title.
@@ -304,6 +310,9 @@ impl Default for Library {
             fail_artwork: false,
             fail_enrichment: false,
             musicbrainz_busy: 0,
+            wikidata_names: vec![],
+            vocadb_names: vec![],
+            vocadb_busy: 0,
             structured_lyrics: json!([]),
             plain_lyrics: "",
             releases: vec![("missing-release", "Missing Release", "2020-01-01")],
@@ -1000,6 +1009,82 @@ async fn cover_art(State(state): State<ServerState>, Path(path): Path<String>) -
     (StatusCode::NOT_FOUND, "Not found").into_response()
 }
 
+/// Wikidata's SPARQL endpoint: answers the names in the query's VALUES list.
+async fn wikidata(State(state): State<ServerState>, body: String) -> Response {
+    let query = url::form_urlencoded::parse(body.as_bytes())
+        .find(|(key, _)| key == "query")
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default();
+    // Each name appears as "name"@ja and "name"@zh.
+    let mut names: Vec<String> = query
+        .split('"')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|pair| pair[1].starts_with("@ja"))
+        .map(|pair| pair[0].to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    state.record(Request::new(
+        "names/wikidata",
+        &[("names", &names.join(","))],
+    ));
+    let known = state.data.lock().unwrap().library.wikidata_names.clone();
+    let bindings: Vec<Value> = names
+        .iter()
+        .filter_map(|name| known.iter().find(|(known, _)| known == name))
+        .flat_map(|(name, labels)| {
+            labels.iter().map(move |label| {
+                json!({
+                    "name": {"type": "literal", "xml:lang": "ja", "value": name},
+                    "label": {"type": "literal", "xml:lang": "en", "value": label},
+                })
+            })
+        })
+        .collect();
+    Json(json!({"head": {"vars": ["name", "label", "kana"]}, "results": {"bindings": bindings}}))
+        .into_response()
+}
+
+/// VocaDB's artist search, by exact name.
+async fn vocadb(
+    State(state): State<ServerState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let name = query.get("query").cloned().unwrap_or_default();
+    state.record(Request::new(
+        "names/vocadb",
+        &[
+            ("query", &name),
+            (
+                "nameMatchMode",
+                query.get("nameMatchMode").map_or("", String::as_str),
+            ),
+        ],
+    ));
+    let mut data = state.data.lock().unwrap();
+    if data.library.vocadb_busy > 0 {
+        data.library.vocadb_busy -= 1;
+        return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+    }
+    let items: Vec<Value> = data
+        .library
+        .vocadb_names
+        .iter()
+        .filter(|(known, _)| *known == name)
+        .map(|(known, aliases)| {
+            let mut names = vec![json!({"language": "Japanese", "value": known})];
+            names.extend(
+                aliases
+                    .iter()
+                    .map(|alias| json!({"language": "Romaji", "value": alias})),
+            );
+            json!({"id": 1, "name": known, "names": names})
+        })
+        .collect();
+    Json(json!({"items": items})).into_response()
+}
+
 async fn metadata(
     State(state): State<ServerState>,
     Path(endpoint): Path<String>,
@@ -1295,6 +1380,8 @@ impl Fixture {
             .route("/api/playlist/{id}", any(native))
             .route("/rest/{endpoint}", any(navidrome))
             .route("/metadata/{*endpoint}", any(metadata))
+            .route("/names/wikidata/sparql", any(wikidata))
+            .route("/names/vocadb/api/artists", any(vocadb))
             .route("/coverart/{*path}", any(cover_art))
             .route("/acoustid/lookup", any(acoustid))
             .route("/api/v0/application", axum::routing::get(slskd_application))
@@ -1428,6 +1515,12 @@ impl Fixture {
         MusicBrainz::with_endpoints(&format!("{}metadata/", self.account.url), Duration::ZERO)
             .and_then(|metadata| metadata.with_covers(&format!("{}coverart/", self.account.url)))
             .and_then(|metadata| metadata.with_acoustid(&format!("{}acoustid/", self.account.url)))
+            .and_then(|metadata| {
+                metadata.with_names(
+                    &format!("{}names/wikidata/", self.account.url),
+                    &format!("{}names/vocadb/", self.account.url),
+                )
+            })
             .unwrap()
     }
 

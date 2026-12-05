@@ -117,6 +117,13 @@ pub enum Command {
     TopSongsLoaded(String, String, Result<TopSongs, String>),
     /// Artist name and ID: list the releases the library lacks.
     Discography(String, String),
+    /// Look up other spellings of the library's Japanese and Chinese artist
+    /// names that are due a lookup.
+    LookUpNames,
+    /// Names, and the spellings found for each; empty when none were.
+    NamesFound(Vec<(String, Vec<String>)>),
+    /// A name lookup ended, finished or not.
+    NamesLookedUp,
     DiscographyLoaded(String, String, String, String, Result<Discography, String>),
     /// Release group: its track list and listening links.
     ReleaseDetails(String),
@@ -1332,6 +1339,8 @@ fn run(
     let mut deleted_playlists = HashSet::new();
     let mut submission_requests = HashSet::new();
     let mut discography_requests = HashSet::new();
+    // Whether a name lookup is running; a sync starts one when none is.
+    let mut looking_up_names = false;
     let mut release_requests: HashSet<String> = HashSet::new();
     let mut open_artist: Option<(u64, String, String)> = None;
     let mut slskd: Option<(String, Slskd)> = None;
@@ -1754,8 +1763,33 @@ fn run(
                             events.send(Event::Artist(*request, catalog.artist_page(name, id)?))?;
                             publish_discography(&catalog, &events, name, id, false)?;
                         }
+                        if can_delete {
+                            tx.send(Command::LookUpNames)?;
+                        }
                     }
                 }
+                Command::LookUpNames => {
+                    let due = catalog.names_to_look_up(chrono::Utc::now().timestamp())?;
+                    if !looking_up_names && !due.is_empty() {
+                        looking_up_names = true;
+                        let mut names = musicbrainz.names();
+                        let tx = tx.clone();
+                        runtime.spawn(async move {
+                            // A failure ends this lookup; the names it didn't
+                            // answer are still due after the next sync.
+                            let _ = names
+                                .look_up(&due, |found| {
+                                    let _ = tx.send(Command::NamesFound(found));
+                                })
+                                .await;
+                            let _ = tx.send(Command::NamesLookedUp);
+                        });
+                    }
+                }
+                Command::NamesFound(found) => {
+                    catalog.save_name_aliases(&found, chrono::Utc::now().timestamp())?;
+                }
+                Command::NamesLookedUp => looking_up_names = false,
                 Command::Query(request, query) => {
                     if request == query_epoch.load(Ordering::Acquire) {
                         current_query = query;

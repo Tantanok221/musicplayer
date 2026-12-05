@@ -335,3 +335,174 @@ fn favorites_filter_combines_hearts_and_ratings() {
     };
     assert_eq!(ids(none), ["both", "hearted"]);
 }
+
+fn credited(id: &str, title: &str, artist: &str, album: &str) -> Track {
+    Track {
+        id: id.into(),
+        title: title.into(),
+        album_id: format!("album-{id}"),
+        album: album.into(),
+        artist: artist.into(),
+        album_artist: artist.into(),
+        duration: 200.,
+        suffix: "flac".into(),
+        ..Default::default()
+    }
+}
+
+fn found(db: &Catalog, text: &str) -> Vec<String> {
+    let query = LibraryQuery {
+        text: text.into(),
+        ..Default::default()
+    };
+    db.tracks(&query, 0, 50)
+        .unwrap()
+        .iter()
+        .map(|track| track.id.clone())
+        .collect()
+}
+
+#[test]
+fn search_matches_each_word_in_any_order_across_fields() {
+    let mut db = Catalog::memory().unwrap();
+    db.put_tracks(
+        &[
+            credited("gone", "Gone", "coldrain", "Fateless"),
+            credited(
+                "prophet",
+                "Fixed View",
+                "Survive Said The Prophet",
+                "Inside Your Head",
+            ),
+        ],
+        1,
+    )
+    .unwrap();
+    assert_eq!(found(&db, "coldrain gone"), ["gone"]);
+    assert_eq!(found(&db, "gone coldrain"), ["gone"]);
+    assert_eq!(found(&db, "survive prophet"), ["prophet"]);
+    assert_eq!(found(&db, "prophet head"), ["prophet"]);
+    assert!(
+        found(&db, "coldrain prophet").is_empty(),
+        "every word must match"
+    );
+}
+
+#[test]
+fn romaji_kana_and_pinyin_find_japanese_and_chinese_names() {
+    let mut db = Catalog::memory().unwrap();
+    db.put_tracks(
+        &[
+            credited("lemon", "Lemon", "米津玄師", "STRAY SHEEP"),
+            credited("haru", "春泥棒", "ヨルシカ", "春泥棒"),
+            credited("jay", "晴天", "周杰伦", "叶惠美"),
+            credited("kaze", "死ぬのがいいわ", "藤井風", "HELP EVER HURT NEVER"),
+            credited("len", "炉心融解", "鏡音レン", "EXIT TUNES"),
+            credited("jihen", "群青日和", "東京事変", "教育"),
+            credited("osera", "Filament", "大瀬良あい", "Apollo"),
+            credited("cold", "Gone", "coldrain", "Fateless"),
+        ],
+        1,
+    )
+    .unwrap();
+    for (text, id) in [
+        ("yonezu kenshi", "lemon"),
+        ("kenshi yonezu", "lemon"),
+        ("yonezu lemon", "lemon"),
+        ("yorushika", "haru"),
+        ("よるしか", "haru"),
+        ("harudorobou", "haru"),
+        ("zhou jie lun", "jay"),
+        ("jielun", "jay"),
+        ("fujii kaze", "kaze"),
+        ("kagamine len", "len"),
+        ("tokyo jihen", "jihen"),
+        ("osera ai", "osera"),
+    ] {
+        assert!(
+            found(&db, text).contains(&id.to_string()),
+            "{text:?} should find {id}, found {:?}",
+            found(&db, text)
+        );
+    }
+    // Readings bend spelling only for Japanese and Chinese text: Latin stays exact.
+    assert!(found(&db, "coltrain").is_empty());
+    assert!(found(&db, "yonezu coldrain").is_empty());
+}
+
+#[test]
+fn literal_matches_rank_before_reading_matches() {
+    let mut db = Catalog::memory().unwrap();
+    db.put_tracks(
+        &[
+            // Sorted by album name, 藤井風's album comes first.
+            credited("reading", "旅路", "藤井風", "A Reading First"),
+            credited("literal", "Kaze no Uta", "Wind Band", "Z Literal Last"),
+        ],
+        1,
+    )
+    .unwrap();
+    let query = LibraryQuery {
+        text: "kaze".into(),
+        sort: Sort::Album,
+        ..Default::default()
+    };
+    let view = db.view(&query).unwrap();
+    let albums: Vec<_> = view.albums.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(albums, ["album-literal", "album-reading"]);
+    let tracks: Vec<_> = view.tracks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(tracks, ["literal", "reading"]);
+    assert_eq!(
+        found(&db, "kaze"),
+        ["literal", "reading"],
+        "later pages keep the rank"
+    );
+    assert_eq!(db.matching_ids(&query).unwrap(), ["literal", "reading"]);
+}
+
+#[test]
+fn looked_up_name_aliases_are_searchable_and_survive_a_resync() {
+    let mut db = Catalog::memory().unwrap();
+    let tracks = [
+        credited("kafu", "フォニイ", "ツミキ feat. 可不", "フォニイ"),
+        credited("latin", "Gone", "coldrain", "Fateless"),
+    ];
+    db.put_tracks(&tracks, 1).unwrap();
+    let now = 1_800_000_000;
+    let mut due = db.names_to_look_up(now).unwrap();
+    due.sort();
+    assert_eq!(
+        due,
+        ["ツミキ", "可不"],
+        "Japanese credits, split, and not titles"
+    );
+    assert!(found(&db, "harmonic").is_empty());
+
+    db.save_name_aliases(
+        &[
+            ("可不".into(), vec!["KAFU".into(), "Harmonic Kafu".into()]),
+            ("ツミキ".into(), vec![]),
+        ],
+        now,
+    )
+    .unwrap();
+    assert_eq!(found(&db, "harmonic"), ["kafu"]);
+    assert!(
+        db.names_to_look_up(now).unwrap().is_empty(),
+        "checked names wait"
+    );
+
+    db.put_tracks(&tracks, 2).unwrap();
+    db.finish_sync(2).unwrap();
+    assert_eq!(
+        found(&db, "harmonic"),
+        ["kafu"],
+        "a resync keeps the aliases"
+    );
+
+    // Names nobody knew are asked again after a month; known ones much later.
+    assert_eq!(db.names_to_look_up(now + 31 * 86_400).unwrap(), ["ツミキ"]);
+    let mut later = db.names_to_look_up(now + 181 * 86_400).unwrap();
+    later.sort();
+    assert_eq!(later, ["ツミキ", "可不"]);
+}

@@ -418,3 +418,22 @@ fn rating_an_open_album_keeps_its_songs_while_the_view_refreshes(cx: &mut TestAp
     cx.update_window(window, |_, window, _| assert!(window.find(song).visible()))
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn romaji_search_finds_japanese_artists_in_either_name_order(cx: &mut TestAppContext) {
+    let (_dir, mut fixture, window, app) = start_explorer(cx);
+    fixture.search(window, "utada hikaru", cx);
+    fixture.diagnose("romaji search", window, &app, cx);
+    assert_explorer(window, &app, &["album-3"], cx);
+    fixture.search(window, "hikaru utada", cx);
+    assert_explorer(window, &app, &["album-3"], cx);
+    fixture.search(window, "ひかる", cx);
+    assert_explorer(window, &app, &["album-3"], cx);
+    // Every word must match: one that matches nothing empties the results.
+    fixture.search(window, "utada coldrain", cx);
+    assert_explorer(window, &app, &[], cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find("library-empty").visible())
+    })
+    .unwrap();
+}

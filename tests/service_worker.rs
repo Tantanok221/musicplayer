@@ -21,6 +21,8 @@ mod lyrics;
 mod metadata;
 #[path = "service_worker/mix.rs"]
 mod mix;
+#[path = "service_worker/names.rs"]
+mod names;
 #[path = "service_worker/playlists.rs"]
 mod playlists;
 #[path = "service_worker/preferences.rs"]

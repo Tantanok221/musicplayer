@@ -25,6 +25,9 @@ pub struct MusicBrainz {
     base: Url,
     covers: Url,
     acoustid: Url,
+    /// Wikidata's query service and VocaDB, for other spellings of names.
+    wikidata: Url,
+    vocadb: Url,
     /// MusicBrainz blocks clients that exceed one request per second.
     interval: Duration,
     last: Arc<Mutex<Option<Instant>>>,
@@ -52,6 +55,8 @@ impl MusicBrainz {
             base: Url::parse(base)?,
             covers: Url::parse("https://coverartarchive.org/")?,
             acoustid: Url::parse("https://api.acoustid.org/v2/")?,
+            wikidata: Url::parse("https://query.wikidata.org/")?,
+            vocadb: Url::parse("https://vocadb.net/")?,
             interval,
             last: Arc::default(),
         })
@@ -60,6 +65,24 @@ impl MusicBrainz {
     /// Fetches front covers from `base` instead of Cover Art Archive.
     pub fn with_covers(mut self, base: &str) -> Result<Self> {
         self.covers = Url::parse(base)?;
+        Ok(self)
+    }
+
+    /// A client for other spellings of artist names, paced like this one.
+    pub fn names(&self) -> crate::names::NameLookup {
+        crate::names::NameLookup {
+            http: self.http.clone(),
+            wikidata: self.wikidata.clone(),
+            vocadb: self.vocadb.clone(),
+            interval: self.interval,
+            started: false,
+        }
+    }
+
+    /// Looks names up at these instead of Wikidata and VocaDB.
+    pub fn with_names(mut self, wikidata: &str, vocadb: &str) -> Result<Self> {
+        self.wikidata = Url::parse(wikidata)?;
+        self.vocadb = Url::parse(vocadb)?;
         Ok(self)
     }
 

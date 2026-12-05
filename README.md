@@ -133,4 +133,6 @@ Then choose Edit Tags… on a song, select several songs with ⌘-click or shift
 
 ## License
 
-MIT. Dependencies keep their own licenses; see `Cargo.lock`.
+MIT. Dependencies keep their own licenses; see `Cargo.lock`. The kanji and
+pinyin reading table search uses comes from KANJIDIC2 (CC BY-SA 4.0) and
+Unihan; see `assets/READINGS-NOTICE.md`.

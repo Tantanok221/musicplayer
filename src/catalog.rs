@@ -3,6 +3,7 @@ use crate::{
     browser::{BrowserView, Facet, NavigatorView},
     listening::ListenReport,
     model::*,
+    readings,
     sorting::{self, Scope, SortSpec},
 };
 use anyhow::{Context, Result};
@@ -10,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -182,6 +183,21 @@ impl Catalog {
                 Ok(!label.trim().is_empty() && normalize(label.trim()) == normalize(target.trim()))
             },
         )?;
+        // reading_rank(text, word, typing): how well the folded search word
+        // spells part of the text through kana and Chinese character
+        // readings, 1 best; 0 when it doesn't. See readings::rank.
+        conn.create_scalar_function(
+            "reading_rank",
+            3,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| {
+                let text = context.get_raw(0).as_str().unwrap_or_default();
+                let word = context.get_raw(1).as_str().unwrap_or_default();
+                let typing = context.get::<bool>(2)?;
+                Ok(readings::rank(text, word, typing).unwrap_or(0))
+            },
+        )?;
         conn.create_scalar_function(
             "shuffle_key",
             2,
@@ -267,6 +283,10 @@ impl Catalog {
             CREATE INDEX IF NOT EXISTS albums_name ON albums(name);
             CREATE INDEX IF NOT EXISTS albums_artist ON albums(artist);
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, data TEXT NOT NULL);
+            -- Other spellings of Japanese and Chinese artist names, looked up online.
+            -- name is normalised; aliases are normalised, one per line, empty when
+            -- nothing was found; checked is when, in Unix seconds.
+            CREATE TABLE IF NOT EXISTS name_aliases (name TEXT PRIMARY KEY, display TEXT NOT NULL, aliases TEXT NOT NULL, checked INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS artist_profiles (key TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS listen_submissions (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, started_ms INTEGER NOT NULL, state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -289,6 +309,7 @@ impl Catalog {
         })
     }
     pub fn put_tracks(&mut self, tracks: &[Track], generation: i64) -> Result<()> {
+        let aliases = self.name_aliases()?;
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached("INSERT INTO tracks
@@ -306,21 +327,7 @@ impl Catalog {
                     anyhow::bail!("Server returned a track without an ID");
                 }
                 let genre = track.genres_label();
-                let credits = track
-                    .contributors
-                    .iter()
-                    .map(|c| c.artist.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let search = normalize(&format!(
-                    "{} {} {} {} {} {}",
-                    track.title,
-                    track.artist_label(),
-                    track.album,
-                    track.album_artist_label(),
-                    genre,
-                    credits
-                ));
+                let search = search_text(track, &aliases);
                 stmt.execute(params![
                     track.id,
                     track.album_id,
@@ -456,6 +463,102 @@ impl Catalog {
         *self.facets.borrow_mut() = None;
         Ok(())
     }
+    /// Japanese and Chinese artist names whose other spellings are due a
+    /// lookup at `now` (Unix seconds): never looked up, found nothing a month
+    /// ago, or found something half a year ago.
+    pub fn names_to_look_up(&self, now: i64) -> Result<Vec<String>> {
+        let mut due_at = HashMap::new();
+        let mut statement = self
+            .conn
+            .prepare("SELECT name, aliases != '', checked FROM name_aliases")?;
+        for row in statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (name, found, checked) = row?;
+            due_at.insert(name, checked + if found { 180 } else { 30 } * 86_400);
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT artist FROM tracks UNION SELECT DISTINCT album_artist FROM tracks",
+        )?;
+        let mut due = Vec::new();
+        let mut seen = HashSet::new();
+        for label in statement.query_map([], |r| r.get::<_, String>(0))? {
+            for name in credit_names(&label?) {
+                let key = normalize(&name);
+                if seen.insert(key.clone()) && due_at.get(&key).is_none_or(|at| *at <= now) {
+                    due.push(name);
+                }
+            }
+        }
+        Ok(due)
+    }
+
+    /// Records what a lookup found for each name, an empty list meaning
+    /// nothing, and makes the found spellings searchable.
+    pub fn save_name_aliases(&mut self, found: &[(String, Vec<String>)], now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut changed = Vec::new();
+        for (name, aliases) in found {
+            let key = normalize(name.trim());
+            let mut spellings: Vec<String> = aliases
+                .iter()
+                .map(|alias| normalize(alias.trim()))
+                .filter(|alias| !alias.is_empty() && *alias != key)
+                .collect();
+            spellings.sort();
+            spellings.dedup();
+            tx.execute(
+                "INSERT INTO name_aliases(name,display,aliases,checked) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(name) DO UPDATE SET display=excluded.display,aliases=excluded.aliases,checked=excluded.checked",
+                params![key, name.trim(), spellings.join("\n"), now],
+            )?;
+            if !spellings.is_empty() {
+                changed.push(key);
+            }
+        }
+        tx.commit()?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let aliases = self.name_aliases()?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut select =
+                tx.prepare("SELECT rowid, data FROM tracks WHERE instr(search, ?1) > 0")?;
+            let mut update =
+                tx.prepare("UPDATE tracks SET search=?2 WHERE rowid=?1 AND search!=?2")?;
+            let mut done = HashSet::new();
+            for key in changed {
+                let rows = select
+                    .query_map([&key], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (rowid, data) in rows {
+                    if done.insert(rowid) {
+                        let track: Track = serde_json::from_str(&data)?;
+                        update.execute(params![rowid, search_text(&track, &aliases)])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Found spellings by normalised name, one per line.
+    fn name_aliases(&self) -> Result<HashMap<String, String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT name, aliases FROM name_aliases WHERE aliases != ''")?;
+        Ok(statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn count(&self) -> Result<usize> {
         Ok(self
             .conn
@@ -472,17 +575,9 @@ impl Catalog {
     fn filters(query: &LibraryQuery) -> (String, Vec<Value>) {
         let mut sql = " WHERE 1=1".to_string();
         let mut values = Vec::new();
-        let text = normalize(query.text.trim());
-        if !text.is_empty() {
-            if text.chars().count() >= 3 {
-                sql.push_str(
-                    " AND tracks.rowid IN (SELECT rowid FROM track_search WHERE track_search MATCH ?)",
-                );
-                values.push(Value::Text(format!("\"{}\"", text.replace('"', "\"\""))));
-            } else {
-                sql.push_str(" AND instr(tracks.search, ?) > 0");
-                values.push(Value::Text(text));
-            }
+        if let Some(condition) = Search::new(&query.text).condition(&mut values) {
+            sql.push_str(" AND ");
+            sql.push_str(&condition);
         }
         if !query.artist.is_empty() {
             sql.push_str(
@@ -576,12 +671,22 @@ impl Catalog {
         }
         (sql, values)
     }
+    /// Track order for `query`; ranked searches read their rank from the
+    /// table `materialize` filled.
     fn order(query: &LibraryQuery) -> String {
         let spec = query
             .ordering
             .clone()
             .unwrap_or_else(|| SortSpec::legacy(query.sort, query.descending, Scope::Tracks));
-        sorting::order(&spec, true)
+        let order = sorting::order(&spec, true);
+        if Self::ranked(query) {
+            rank_first(
+                &order,
+                "(SELECT tier FROM temp.view_rows WHERE id=tracks.rowid)",
+            )
+        } else {
+            order
+        }
     }
     pub fn tracks(
         &self,
@@ -589,7 +694,7 @@ impl Catalog {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Arc<Track>>> {
-        let (filter, values) = Self::filters(query);
+        let (filter, values) = self.prepared(query)?;
         self.tracks_where(query, &filter, values, offset, limit)
     }
     fn tracks_where(
@@ -613,7 +718,7 @@ impl Catalog {
             .collect()
     }
     pub fn matching_ids(&self, query: &LibraryQuery) -> Result<Vec<String>> {
-        let (filter, values) = Self::filters(query);
+        let (filter, values) = self.prepared(query)?;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT tracks.id FROM tracks{}{filter}{}",
             sorting::TRACK_JOINS,
@@ -626,20 +731,31 @@ impl Catalog {
     /// Filters that call back into Rust or parse each track's JSON. A view runs
     /// its filter in several queries, so these are worked out once up front.
     fn costly(query: &LibraryQuery) -> bool {
-        !query.artist.is_empty()
+        Self::ranked(query)
+            || !query.artist.is_empty()
             || !query.performer.is_empty()
             || !query.selection.artists.is_empty()
             || !query.record_label.trim().is_empty()
     }
-    /// Stores the tracks matching `query` in a temporary in-memory table and
-    /// returns a filter that reads from it.
+    /// Whether search words may match through readings, which rank after
+    /// tracks that match every word as written.
+    fn ranked(query: &LibraryQuery) -> bool {
+        Search::new(&query.text).ranked()
+    }
+    /// Stores the tracks matching `query` in a temporary in-memory table, with
+    /// their rank (see `Search::rank`), and returns a filter that reads from it.
     fn materialize(&self, query: &LibraryQuery) -> Result<(String, Vec<Value>)> {
-        let (filter, values) = Self::filters(query);
+        let (filter, filter_values) = Self::filters(query);
+        let mut values = Vec::new();
+        let tier = Search::new(&query.text)
+            .rank(&mut values)
+            .unwrap_or_else(|| "0".into());
+        values.extend(filter_values);
         self.conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS view_rows(id INTEGER PRIMARY KEY); DELETE FROM temp.view_rows;",
+            "CREATE TEMP TABLE IF NOT EXISTS view_rows(id INTEGER PRIMARY KEY, tier INTEGER NOT NULL); DELETE FROM temp.view_rows;",
         )?;
         self.conn.execute(
-            &format!("INSERT INTO temp.view_rows SELECT tracks.rowid FROM tracks{filter}"),
+            &format!("INSERT INTO temp.view_rows SELECT tracks.rowid, {tier} FROM tracks{filter}"),
             params_from_iter(values),
         )?;
         Ok((
@@ -647,12 +763,16 @@ impl Catalog {
             Vec::new(),
         ))
     }
-    pub fn view(&self, query: &LibraryQuery) -> Result<LibraryView> {
-        let (filter, values) = if Self::costly(query) {
-            self.materialize(query)?
+    /// The filter for `query`, worked out once up front when it is costly.
+    fn prepared(&self, query: &LibraryQuery) -> Result<(String, Vec<Value>)> {
+        if Self::costly(query) {
+            self.materialize(query)
         } else {
-            Self::filters(query)
-        };
+            Ok(Self::filters(query))
+        }
+    }
+    pub fn view(&self, query: &LibraryQuery) -> Result<LibraryView> {
+        let (filter, values) = self.prepared(query)?;
         let track_count = self.conn.query_row(
             &format!("SELECT count(*) FROM tracks{filter}"),
             params_from_iter(values.clone()),
@@ -663,7 +783,14 @@ impl Catalog {
             .clone()
             .unwrap_or_else(|| SortSpec::legacy(query.sort, query.descending, Scope::Albums))
             .validated(Scope::Albums);
-        let mut stmt = self.conn.prepare(&format!("SELECT albums.data FROM albums{} WHERE albums.id IN (SELECT DISTINCT album_id FROM tracks{filter}){}", sorting::ALBUM_JOINS, sorting::order(&spec,false)))?;
+        let mut order = sorting::order(&spec, false);
+        if Self::ranked(query) {
+            order = rank_first(
+                &order,
+                "(SELECT min(v.tier) FROM temp.view_rows v JOIN tracks t ON t.rowid=v.id WHERE t.album_id=albums.id)",
+            );
+        }
+        let mut stmt = self.conn.prepare(&format!("SELECT albums.data FROM albums{} WHERE albums.id IN (SELECT DISTINCT album_id FROM tracks{filter}){order}", sorting::ALBUM_JOINS))?;
         let albums = stmt
             .query_map(params_from_iter(values.clone()), |r| r.get::<_, String>(0))?
             .map(|r| Ok(Arc::new(serde_json::from_str(&r?)?)))
@@ -1385,5 +1512,266 @@ impl Catalog {
             .query_map([], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
             .collect()
+    }
+}
+
+/// One word of a search: how it matches as written, and its folded spelling
+/// when it may also match through readings.
+struct SearchWord {
+    literal: &'static str,
+    value: Value,
+    reading: Option<String>,
+    /// The last word, which may still be half typed.
+    typing: bool,
+}
+
+/// What a search matches. Each word must match somewhere in a track, in any
+/// order, as written or through readings. Several romaji or kana words may
+/// also spell one name together, as "zhou jie lun" spells 周杰伦.
+struct Search {
+    words: Vec<SearchWord>,
+    joined: Option<String>,
+}
+
+impl Search {
+    fn new(text: &str) -> Self {
+        let text = normalize(text.trim());
+        let count = text.split_whitespace().count();
+        let words = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(index, word)| {
+                let (literal, value) = if word.chars().count() >= 3 {
+                    (
+                        "tracks.rowid IN (SELECT rowid FROM track_search WHERE track_search MATCH ?)",
+                        format!("\"{}\"", word.replace('"', "\"\"")),
+                    )
+                } else {
+                    ("instr(tracks.search, ?) > 0", word.to_string())
+                };
+                SearchWord {
+                    literal,
+                    value: Value::Text(value),
+                    reading: readings::search_word(word),
+                    typing: index + 1 == count,
+                }
+            })
+            .collect::<Vec<_>>();
+        let joined = (count > 1)
+            .then(|| readings::search_word(&text.split_whitespace().collect::<String>()))
+            .flatten();
+        Self { words, joined }
+    }
+
+    /// Whether some tracks may match through readings, and so rank lower.
+    fn ranked(&self) -> bool {
+        self.joined.is_some() || self.words.iter().any(|word| word.reading.is_some())
+    }
+
+    /// The SQL condition, with its values pushed onto `values`; None when
+    /// the search is empty.
+    fn condition(&self, values: &mut Vec<Value>) -> Option<String> {
+        if self.words.is_empty() {
+            return None;
+        }
+        let each = self
+            .words
+            .iter()
+            .map(|word| match &word.reading {
+                Some(reading) => {
+                    values.extend([
+                        word.value.clone(),
+                        Value::Text(reading.clone()),
+                        Value::Integer(word.typing.into()),
+                    ]);
+                    format!(
+                        "({} OR reading_rank(tracks.search, ?, ?) > 0)",
+                        word.literal
+                    )
+                }
+                None => {
+                    values.push(word.value.clone());
+                    word.literal.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        Some(match &self.joined {
+            Some(joined) => {
+                values.push(Value::Text(joined.clone()));
+                format!("(({each}) OR reading_rank(tracks.search, ?, 1) > 0)")
+            }
+            None => each,
+        })
+    }
+
+    /// The SQL rank of a matching track, with its values pushed onto
+    /// `values`: 0 when every word matches as written, else how well the
+    /// readings fit (see readings::rank), the worst word deciding. None when
+    /// no word can match through readings.
+    fn rank(&self, values: &mut Vec<Value>) -> Option<String> {
+        if !self.ranked() {
+            return None;
+        }
+        // A word or spelling that doesn't match ranks below every match.
+        const MISS: &str = "99";
+        let words = self
+            .words
+            .iter()
+            .map(|word| {
+                values.push(word.value.clone());
+                match &word.reading {
+                    Some(reading) => {
+                        values.extend([
+                            Value::Text(reading.clone()),
+                            Value::Integer(word.typing.into()),
+                        ]);
+                        format!(
+                            "CASE WHEN {} THEN 0 ELSE coalesce(nullif(reading_rank(tracks.search, ?, ?), 0), {MISS}) END",
+                            word.literal
+                        )
+                    }
+                    None => format!("CASE WHEN {} THEN 0 ELSE {MISS} END", word.literal),
+                }
+            })
+            .collect::<Vec<_>>();
+        let words = match words.len() {
+            1 => words[0].clone(),
+            _ => format!("max({})", words.join(", ")),
+        };
+        Some(match &self.joined {
+            Some(joined) => {
+                values.push(Value::Text(joined.clone()));
+                format!(
+                    "min({words}, coalesce(nullif(reading_rank(tracks.search, ?, 1), 0), {MISS}))"
+                )
+            }
+            None => words,
+        })
+    }
+}
+
+/// `order` with `rank` as its first, ascending key.
+fn rank_first(order: &str, rank: &str) -> String {
+    order.replacen(" ORDER BY ", &format!(" ORDER BY {rank} ASC,"), 1)
+}
+
+/// What a track's search text holds: its title, credits, album and genres,
+/// and the other spellings found for its Japanese and Chinese artist names.
+fn search_text(track: &Track, aliases: &HashMap<String, String>) -> String {
+    let credits = track
+        .contributors
+        .iter()
+        .map(|c| c.artist.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = format!(
+        "{} {} {} {} {} {}",
+        track.title,
+        track.artist_label(),
+        track.album,
+        track.album_artist_label(),
+        track.genres_label(),
+        credits
+    );
+    if !aliases.is_empty() {
+        let mut seen = HashSet::new();
+        let names = [track.artist_label(), track.album_artist_label()]
+            .into_iter()
+            .chain(track.contributors.iter().map(|c| c.artist.name.as_str()))
+            .flat_map(credit_names);
+        for name in names {
+            let key = normalize(&name);
+            if let Some(spellings) = aliases.get(&key)
+                && seen.insert(key)
+            {
+                for spelling in spellings.lines() {
+                    text.push(' ');
+                    text.push_str(spelling);
+                }
+            }
+        }
+    }
+    normalize(&text)
+}
+
+/// The Japanese and Chinese artist names in a credit such as
+/// "ツミキ feat. 可不" or "星咲あかり（CV：赤尾ひかる）", as written.
+pub fn credit_names(label: &str) -> Vec<String> {
+    const SEPARATORS: &[char] = &[
+        ',', '、', '，', '/', '／', '×', '&', '＆', '+', '＋', '(', ')', '（', '）', '[', ']',
+        '【', '】', '「', '」', ';', '；', '|',
+    ];
+    const JOINERS: &[&str] = &[
+        "feat.",
+        "feat",
+        "ft.",
+        "ft",
+        "featuring",
+        "vs.",
+        "vs",
+        "x",
+        "with",
+        "and",
+        "cv:",
+        "cv：",
+        "cv",
+        "-",
+        "–",
+        "—",
+    ];
+    let mut names = Vec::new();
+    for piece in label.split(SEPARATORS) {
+        let mut current: Vec<&str> = Vec::new();
+        let mut finish = |current: &mut Vec<&str>| {
+            let name = current.join(" ");
+            if readings::has_readings(&name) {
+                names.push(name);
+            }
+            current.clear();
+        };
+        for token in piece.split_whitespace() {
+            let lower = token.to_lowercase();
+            if JOINERS.contains(&lower.as_str()) {
+                finish(&mut current);
+                continue;
+            }
+            // A joiner written against the name: "feat.ウォルピスカーター", "CV:赤尾ひかる".
+            let glued = ["feat.", "ft.", "cv:", "cv："]
+                .into_iter()
+                .find(|joiner| lower.starts_with(joiner) && lower.len() > joiner.len());
+            if let Some(joiner) = glued {
+                finish(&mut current);
+                let skip = joiner.chars().count();
+                let start = token
+                    .char_indices()
+                    .nth(skip)
+                    .map_or(token.len(), |(i, _)| i);
+                current.push(&token[start..]);
+                continue;
+            }
+            current.push(token);
+        }
+        finish(&mut current);
+    }
+    names
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::credit_names;
+
+    #[test]
+    fn credits_split_into_japanese_and_chinese_names() {
+        assert_eq!(credit_names("ツミキ feat. 可不"), ["ツミキ", "可不"]);
+        assert_eq!(credit_names("40mP feat.シャノ"), ["シャノ"]);
+        assert_eq!(
+            credit_names("星咲あかり（CV：赤尾ひかる）、藤沢柚子"),
+            ["星咲あかり", "赤尾ひかる", "藤沢柚子"]
+        );
+        assert_eq!(credit_names("Daoko×米津玄師"), ["米津玄師"]);
+        assert_eq!(credit_names("Kenshi Yonezu - 米津玄師"), ["米津玄師"]);
+        assert_eq!(credit_names("アイナ・ジ・エンド"), ["アイナ・ジ・エンド"]);
+        assert!(credit_names("coldrain").is_empty());
     }
 }

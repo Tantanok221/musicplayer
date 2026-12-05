@@ -27,6 +27,8 @@ worker suite to expose flaky timing.
 | Feature | UI code (`src/ui/`) | Pure logic | Tests |
 | --- | --- | --- | --- |
 | Tabs, Back/Forward | `tabs.rs`, `navigation.rs` | `browser::{Tabs, History}` | `tests/ui/tabs.rs`, `tests/browser.rs` |
+| Library search (every word in any order, romaji/kana/pinyin readings of Japanese and Chinese names, exact matches ranked first) | `ui.rs` (search box), `library.rs` | `catalog::Search`, `readings::{rank, fold, romaji, search_word}`, `Catalog::credit_names` | `tests/catalog.rs`, `tests/ui/explorer.rs`, `readings` unit tests |
+| Other spellings of Japanese and Chinese artist names, looked up after a sync (Wikidata, then VocaDB) | — | `names::NameLookup`, `Catalog::{names_to_look_up, save_name_aliases}` | `tests/service_worker/names.rs`, `tests/catalog.rs`, `names` unit tests |
 | Music Explorer, navigator, sorting, cover settling, album panel songs | `library.rs`, `navigator.rs`, `sorting_controls.rs`, `albums.rs` | `catalog`, `sorting`, `browser`, `ui::library::ArtSettle`, `panel_songs::PanelSongs` | `tests/ui/{explorer,large_library}.rs`, `tests/{sorting,catalog,navigator}.rs`, `ui::library` and `panel_songs` unit tests |
 | Album and song favorites/ratings | `feedback.rs`, `album_feedback.rs` | `feedback::{Feedback, optimistic_*}` | `tests/ui/{album_feedback,song_feedback,worker}.rs`, `tests/service_worker/feedback.rs`, `feedback` unit tests |
 | Artist pages, albums | `artist_page.rs`, `albums.rs` | `artists`, `discography` | `tests/ui/artists.rs`, `tests/service_worker/{artists,metadata}.rs` |
