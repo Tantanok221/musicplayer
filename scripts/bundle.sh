@@ -15,34 +15,18 @@ trap 'rm -rf "$staging_dir"' EXIT
 app_path="$staging_dir/Sonora.app"
 mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Frameworks" "$app_path/Contents/Resources"
 cp "target/$profile/sonora" "$app_path/Contents/MacOS/sonora"
-# Bundle libonnxruntime.dylib in Contents/Frameworks for runtime dynamic loading.
-# If absent locally, fetch the pinned official macOS arm64 release into target/ort-cache.
+# Karaoke loads ONNX Runtime from Contents/Frameworks at run time. Without it
+# the app still runs but karaoke is unavailable, so a release (with
+# SONORA_REQUIRE_ORT=1) must not ship without it.
 ort_dylib="${ORT_DYLIB_PATH:-}"
 if [[ -z "$ort_dylib" || ! -f "$ort_dylib" ]]; then
-  for candidate in target/$profile/libonnxruntime.dylib(N) target/ort-cache/libonnxruntime.dylib(N); do
-    ort_dylib="$candidate"
-    break
-  done
-fi
-if [[ -z "$ort_dylib" || ! -f "$ort_dylib" ]] && command -v curl >/dev/null; then
-  ort_version="${SONORA_ORT_VERSION:-1.22.0}"
-  ort_arch="$(uname -m)"
-  if [[ "$ort_arch" == "arm64" ]]; then
-    ort_slug="onnxruntime-osx-arm64-${ort_version}"
-  else
-    ort_slug="onnxruntime-osx-x86_64-${ort_version}"
-  fi
-  mkdir -p target/ort-cache
-  ort_tgz="target/ort-cache/${ort_slug}.tgz"
-  if curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/${ort_slug}.tgz" -o "$ort_tgz"; then
-    tar -xzf "$ort_tgz" -C target/ort-cache
-    extracted="target/ort-cache/${ort_slug}/lib/libonnxruntime.${ort_version}.dylib"
-    if [[ -f "$extracted" ]]; then
-      cp "$extracted" target/ort-cache/libonnxruntime.dylib
-      ort_dylib="target/ort-cache/libonnxruntime.dylib"
+  if ! ort_dylib="$(scripts/onnxruntime.sh target/ort-cache)"; then
+    ort_dylib=""
+    if [[ "${SONORA_REQUIRE_ORT:-}" == 1 ]]; then
+      print -u2 'Error: could not get libonnxruntime.dylib.'
+      exit 1
     fi
-  else
-    print -u2 'Warning: could not download libonnxruntime.dylib; karaoke mode will be unavailable in this bundle.'
+    print -u2 'Warning: could not get libonnxruntime.dylib; karaoke mode will be unavailable in this bundle.'
   fi
 fi
 if [[ -n "$ort_dylib" && -f "$ort_dylib" ]]; then
