@@ -86,7 +86,6 @@ impl Mutation {
 }
 #[derive(Clone)]
 pub enum Command {
-    RetryKaraoke,
     CancelSmartPlaylist,
     LoadSmartRules(String),
     SaveSmartPlaylist {
@@ -339,8 +338,6 @@ pub enum Event {
     ReleaseLoaded(String, Result<Arc<crate::autotag::Release>, String>),
     /// The MusicBrainz recording AcoustID found for a song.
     SoundIdentified(TrackId, Result<String, String>),
-    /// Live status of real-time karaoke model download or vocal separation.
-    KaraokeStatus(crate::karaoke::KaraokeStatus),
 }
 #[derive(Clone)]
 pub struct Service {
@@ -726,125 +723,6 @@ fn persist_preferences(catalog: &Catalog, player: &PlayerHandle, prefs: Preferen
     player.send(PlayerCommand::Preferences(Box::new(prefs)));
     Ok(())
 }
-
-struct KaraokeDownloader {
-    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    in_flight: Arc<std::sync::atomic::AtomicBool>,
-    model_loaded: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Default for KaraokeDownloader {
-    fn default() -> Self {
-        Self {
-            cancel: None,
-            in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            model_loaded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-}
-
-impl KaraokeDownloader {
-    fn retry(
-        &mut self,
-        paths: &Paths,
-        runtime: &tokio::runtime::Handle,
-        player: &PlayerHandle,
-        events: &Sender<Event>,
-    ) {
-        use std::sync::atomic::Ordering;
-        if let Some(cancel) = self.cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-        self.in_flight.store(false, Ordering::Release);
-        self.model_loaded.store(false, Ordering::Release);
-        self.sync(true, paths, runtime, player, events);
-    }
-
-    fn sync(
-        &mut self,
-        enabled: bool,
-        paths: &Paths,
-        runtime: &tokio::runtime::Handle,
-        player: &PlayerHandle,
-        events: &Sender<Event>,
-    ) {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        if !enabled {
-            if let Some(cancel) = self.cancel.take() {
-                cancel.store(true, Ordering::Release);
-            }
-            self.in_flight.store(false, Ordering::Release);
-            let _ = events.send(Event::KaraokeStatus(crate::karaoke::KaraokeStatus::Off));
-            return;
-        }
-        if self.model_loaded.load(Ordering::Acquire) || self.in_flight.load(Ordering::Acquire) {
-            return;
-        }
-        let models_dir = paths.cache.join("models");
-        let spec = crate::karaoke::pinned_model();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = Some(cancel.clone());
-        self.in_flight.store(true, Ordering::Release);
-        let initial = if crate::karaoke::model_cache_path(&models_dir, &spec).is_file() {
-            crate::karaoke::KaraokeStatus::Preparing
-        } else {
-            crate::karaoke::KaraokeStatus::Downloading {
-                downloaded: 0,
-                total: spec.size_bytes,
-            }
-        };
-        let _ = events.send(Event::KaraokeStatus(initial.clone()));
-        player.send(PlayerCommand::KaraokeStatus(initial));
-
-        let player = player.clone();
-        let events = events.clone();
-        let in_flight = self.in_flight.clone();
-        let model_loaded = self.model_loaded.clone();
-        runtime.spawn(async move {
-            let client = reqwest::Client::new();
-            let last_reported = Arc::new(AtomicU64::new(0));
-            let ev_progress = events.clone();
-            let pl_progress = player.clone();
-            // Always go through ensure_model so cached files are SHA-256 verified and
-            // truncated/corrupt files are deleted and re-downloaded automatically.
-            let res = crate::karaoke::ensure_model(
-                &client,
-                &models_dir,
-                &spec,
-                cancel.clone(),
-                move |downloaded, total| {
-                    let prev = last_reported.load(Ordering::Relaxed);
-                    if prev == 0
-                        || downloaded.saturating_sub(prev) >= 256 * 1024
-                        || total.is_some_and(|t| downloaded >= t)
-                    {
-                        last_reported.store(downloaded, Ordering::Relaxed);
-                        let st = crate::karaoke::KaraokeStatus::Downloading { downloaded, total };
-                        let _ = ev_progress.send(Event::KaraokeStatus(st.clone()));
-                        pl_progress.send(PlayerCommand::KaraokeStatus(st));
-                    }
-                },
-            )
-            .await;
-            in_flight.store(false, Ordering::Release);
-            match res {
-                Ok(path) => {
-                    model_loaded.store(true, Ordering::Release);
-                    player.send(PlayerCommand::KaraokeModel(Some(path)));
-                }
-                Err(err) => {
-                    if !cancel.load(Ordering::Acquire) {
-                        let st = crate::karaoke::KaraokeStatus::Unavailable(format!(
-                            "Could not download karaoke model: {err:#}"
-                        ));
-                        let _ = events.send(Event::KaraokeStatus(st.clone()));
-                        player.send(PlayerCommand::KaraokeStatus(st));
-                    }
-                }
-            }
-        });
-    }
-}
 impl Service {
     pub fn start(paths: Paths, runtime: tokio::runtime::Handle) -> (Self, Receiver<Event>) {
         let (tx, rx) = flume::unbounded();
@@ -929,9 +807,6 @@ fn forward_player_events(
             }
             PlayerEvent::Scrobble(report) => {
                 let _ = command_tx.send(Command::Scrobble(report));
-            }
-            PlayerEvent::KaraokeStatus(status) => {
-                let _ = event_tx.send(Event::KaraokeStatus(status));
             }
             PlayerEvent::Error(error) => {
                 let _ = event_tx.send(Event::Error(error));
@@ -1371,7 +1246,6 @@ fn run(
     let mut devices =
         device_sync::DeviceSync::new(runtime.clone(), tx.clone(), playback_sample.subscribe());
     let mut queue_sync = play_queue::QueueSync::new(&runtime);
-    let mut karaoke_download = KaraokeDownloader::default();
     let mut account = paths.account()?;
     let playlist_track_edits = Arc::new(tokio::sync::Mutex::new(()));
     let mut catalog = Catalog::open(&catalog_path(&paths, account.as_ref()))?;
@@ -1383,9 +1257,6 @@ fn run(
         account.as_ref().map(Account::namespace).unwrap_or_default(),
     )?;
     events.send(Event::Ready(account.clone(), prefs.clone()))?;
-    if prefs.karaoke {
-        karaoke_download.sync(true, &paths, &runtime, &player, &events);
-    }
     let updates = updates::Updates::start(updater, &runtime, events.clone());
     devices.configure(&paths, account.as_ref(), &prefs, &events);
     events.send(Event::Playlists(catalog.playlist_summaries()?))?;
@@ -1577,9 +1448,6 @@ fn run(
         );
         let result: Result<()> = (|| {
             match command {
-                Command::RetryKaraoke => {
-                    karaoke_download.retry(&paths, &runtime, &player, &events);
-                }
                 Command::CancelSmartPlaylist => native_editor.reset(),
                 Command::LoadSmartRules(id) => {
                     native::Editor::require_server(server.as_ref())?;
@@ -2990,7 +2858,6 @@ fn run(
                             devices.rollback_transfer(&catalog, &player)?;
                         }
                         persist_preferences(&catalog, &player, prefs.clone())?;
-                        karaoke_download.sync(prefs.karaoke, &paths, &runtime, &player, &events);
                         devices.configure(&paths, account.as_ref(), &prefs, &events);
                         devices.share_preferences(&previous, &prefs, &catalog)
                     })();

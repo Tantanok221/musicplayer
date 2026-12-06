@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -134,12 +134,6 @@ pub enum PlayerCommand {
     /// A rescan gave a queued song a new ID: replace the old ID's entries.
     RetagTrack(String, Arc<Track>),
     SaveQueue(Sender<SavedQueue>),
-    /// Sets (or clears) the verified ONNX model path used for real-time karaoke separation.
-    KaraokeModel(Option<std::path::PathBuf>),
-    /// Reports download/availability status from the service worker so snapshots stay in sync.
-    KaraokeStatus(crate::karaoke::KaraokeStatus),
-    /// Live vocal gain preview while dragging the slider (persisted on release).
-    KaraokeVocalGain(f32),
     Retry,
     ClearError,
     Shutdown,
@@ -149,7 +143,6 @@ pub enum PlayerEvent {
     Snapshot(PlaybackSnapshot),
     Persist(String, SavedQueue),
     Scrobble(ListenReport),
-    KaraokeStatus(crate::karaoke::KaraokeStatus),
     Error(String),
 }
 
@@ -215,9 +208,7 @@ type CancelDownload = Box<dyn Fn() + Send>;
 struct Clock {
     listen_tx: Sender<AudioProgress>,
     listen_rx: Receiver<AudioProgress>,
-    karaoke_status_tx: Sender<crate::karaoke::KaraokeStatus>,
-    karaoke_status_rx: Receiver<crate::karaoke::KaraokeStatus>,
-    epoch: Arc<AtomicU64>,
+    epoch: AtomicU64,
     active: AtomicUsize,
     active_listen: AtomicU64,
     boundary: AtomicU64,
@@ -228,8 +219,6 @@ struct Clock {
     buffering: AtomicBool,
     finished: AtomicBool,
     volume: AtomicU64,
-    karaoke_enabled: AtomicBool,
-    vocal_gain: AtomicU32,
     tap: SampleTap,
     /// Cancels each HTTP download by the epoch that opened it. A stalled download
     /// blocks its decoder's reads, so stale ones must be cancelled to release them.
@@ -238,13 +227,10 @@ struct Clock {
 impl Default for Clock {
     fn default() -> Self {
         let (listen_tx, listen_rx) = flume::unbounded();
-        let (karaoke_status_tx, karaoke_status_rx) = flume::unbounded();
         Self {
             listen_tx,
             listen_rx,
-            karaoke_status_tx,
-            karaoke_status_rx,
-            epoch: Arc::new(AtomicU64::new(0)),
+            epoch: AtomicU64::new(0),
             active: AtomicUsize::new(usize::MAX),
             active_listen: AtomicU64::new(0),
             boundary: AtomicU64::new(0),
@@ -255,8 +241,6 @@ impl Default for Clock {
             buffering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             volume: AtomicU64::new(0.7f64.to_bits()),
-            karaoke_enabled: AtomicBool::new(false),
-            vocal_gain: AtomicU32::new(0.0f32.to_bits()),
             tap: SampleTap::default(),
             downloads: Mutex::default(),
         }
@@ -313,7 +297,6 @@ struct Packet {
     position: Option<f64>,
     format: AudioFormat,
     samples: Vec<f32>,
-    vocals: Option<Arc<crate::karaoke::VocalSlot>>,
     end: bool,
 }
 struct BufferedAudio {
@@ -326,8 +309,6 @@ struct BufferedAudio {
     reported: usize,
     listen_started_ms: i64,
     packet: Option<Packet>,
-    packet_vocals: Option<Vec<f32>>,
-    karaoke: crate::karaoke::KaraokeMixer,
     offset: usize,
     visual_sum: f32,
     visual_channel: u16,
@@ -351,8 +332,6 @@ impl BufferedAudio {
             reported: 0,
             listen_started_ms: 0,
             packet: None,
-            packet_vocals: None,
-            karaoke: crate::karaoke::KaraokeMixer::new(),
             offset: 0,
             visual_sum: 0.,
             visual_channel: 0,
@@ -411,8 +390,6 @@ impl Iterator for BufferedAudio {
             self.visual_sum = 0.;
             self.visual_channel = 0;
             self.waiting_format = None;
-            self.packet_vocals = None;
-            self.karaoke.reset();
             self.clock.tap.reset();
         }
         if self.waiting_format == Some(epoch) {
@@ -421,7 +398,6 @@ impl Iterator for BufferedAudio {
         if self.packet.as_ref().is_some_and(|p| p.epoch != epoch) {
             self.report_progress();
             self.packet = None;
-            self.packet_vocals = None;
             self.offset = 0;
         }
         if self
@@ -431,7 +407,6 @@ impl Iterator for BufferedAudio {
         {
             self.report_progress();
             self.packet = None;
-            self.packet_vocals = None;
             while let Some(packet) = self.pending.take().or_else(|| self.rx.try_recv().ok()) {
                 if packet.epoch != epoch {
                     continue;
@@ -473,23 +448,6 @@ impl Iterator for BufferedAudio {
                 }
                 self.clock.active.store(packet.index, Ordering::Release);
                 self.clock.tap.set_rate(self.format.rate.get());
-                let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Relaxed);
-                let vocals = match packet.vocals.as_ref() {
-                    Some(slot) => match slot.try_take() {
-                        Some(v) => Some(v),
-                        None => {
-                            if karaoke_on {
-                                slot.mark_expired();
-                            }
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                if let Some(status) = self.karaoke.on_packet(karaoke_on, vocals.is_some()) {
-                    let _ = self.clock.karaoke_status_tx.send(status);
-                }
-                self.packet_vocals = vocals;
                 self.packet = Some(packet);
                 self.offset = 0;
                 self.reported = 0;
@@ -499,40 +457,11 @@ impl Iterator for BufferedAudio {
         if let Some(packet) = &self.packet
             && let Some(sample) = packet.samples.get(self.offset)
         {
-            let karaoke_on = self.clock.karaoke_enabled.load(Ordering::Relaxed);
-            if karaoke_on && self.packet_vocals.is_some() && self.pending.is_none() {
-                self.pending = self.rx.try_recv().ok();
-            }
-            let fade_out_samples = if karaoke_on
-                && self.packet_vocals.is_some()
-                && self.pending.as_ref().is_some_and(|next| {
-                    next.epoch == epoch
-                        && !next.end
-                        && next.vocals.as_ref().is_some_and(|s| !s.is_ready())
-                }) {
-                Some(packet.samples.len().saturating_sub(self.offset))
-            } else {
-                None
-            };
-            let vocal = self
-                .packet_vocals
-                .as_ref()
-                .and_then(|v| v.get(self.offset).copied());
             self.offset += 1;
             self.clock.samples.fetch_add(1, Ordering::Relaxed);
             self.clock.buffering.store(false, Ordering::Relaxed);
-            let vocal_gain = f32::from_bits(self.clock.vocal_gain.load(Ordering::Relaxed));
-            let mixed = self.karaoke.mix_sample_with_fade(
-                *sample,
-                vocal,
-                karaoke_on,
-                vocal_gain,
-                fade_out_samples,
-                self.format.rate.get(),
-                self.format.channels.get(),
-            );
             let volume = f64::from_bits(self.clock.volume.load(Ordering::Relaxed)) as f32;
-            let output = mixed * volume;
+            let output = sample * volume;
             self.visual_sum += output;
             self.visual_channel += 1;
             let channels = self.format.channels.get();
@@ -652,78 +581,6 @@ fn send_packet(tx: &Sender<Packet>, mut packet: Packet, clock: &Clock) -> bool {
     }
 }
 
-/// Target lookahead ahead of `bounded(96)` when karaoke is enabled: covers one
-/// HTDemucs 7.8 s window plus one ~5.85 s hop plus inference headroom so steady-state
-/// packets always have separated vocals ready before playback reaches them.
-const KARAOKE_LOOKAHEAD_SECS: usize = 16;
-
-#[derive(Default)]
-struct KaraokeLookahead {
-    queue: std::collections::VecDeque<(Packet, usize)>,
-    buffered_frames: usize,
-}
-
-impl KaraokeLookahead {
-    fn drain_ready(&mut self, tx: &Sender<Packet>, clock: &Clock, epoch: u64) -> bool {
-        while let Some((packet, frames)) = self.queue.pop_front() {
-            if clock.epoch.load(Ordering::Acquire) != epoch {
-                return false;
-            }
-            match tx.try_send(packet) {
-                Ok(()) => {
-                    self.buffered_frames = self.buffered_frames.saturating_sub(frames);
-                }
-                Err(flume::TrySendError::Full(packet)) => {
-                    self.queue.push_front((packet, frames));
-                    return true;
-                }
-                Err(flume::TrySendError::Disconnected(_)) => return false,
-            }
-        }
-        true
-    }
-
-    fn push(
-        &mut self,
-        packet: Packet,
-        tx: &Sender<Packet>,
-        clock: &Clock,
-        epoch: u64,
-        target_frames: usize,
-    ) -> bool {
-        if target_frames == 0 && self.queue.is_empty() {
-            return send_packet(tx, packet, clock);
-        }
-        let channels = usize::from(packet.format.channels.get()).max(1);
-        let frames = packet.samples.len() / channels;
-        self.buffered_frames += frames;
-        self.queue.push_back((packet, frames));
-        if !self.drain_ready(tx, clock, epoch) {
-            return false;
-        }
-        while self.buffered_frames > target_frames {
-            let Some((front, front_frames)) = self.queue.pop_front() else {
-                break;
-            };
-            self.buffered_frames = self.buffered_frames.saturating_sub(front_frames);
-            if !send_packet(tx, front, clock) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn flush_all(&mut self, tx: &Sender<Packet>, clock: &Clock) -> bool {
-        while let Some((front, front_frames)) = self.queue.pop_front() {
-            self.buffered_frames = self.buffered_frames.saturating_sub(front_frames);
-            if !send_packet(tx, front, clock) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 /// The queue and repeat mode a running decoder follows. The player edits it in
 /// place so repeat, shuffle, and queue additions apply at the next track
 /// boundary without restarting the audible track.
@@ -833,7 +690,6 @@ fn decode_queue(
     clock: Arc<Clock>,
     errors: Sender<(u64, String)>,
     runtime: tokio::runtime::Handle,
-    karaoke: Option<crate::karaoke::KaraokeWorker>,
 ) {
     let DecodeRequest {
         mut listen_id,
@@ -846,7 +702,6 @@ fn decode_queue(
     } = request;
     // Start the next HTTP buffer while the current decoder still has queued PCM.
     let mut prefetched = Prefetch(None);
-    let mut lookahead = KaraokeLookahead::default();
     let mut final_format = None;
     let mut current = {
         let mut plan = plan.lock().unwrap();
@@ -922,8 +777,6 @@ fn decode_queue(
         final_format = Some(format);
         let mut pcm = decoded;
         let mut first = true;
-        let mut submitted_karaoke = false;
-        let track_seq = listen_id;
         loop {
             if clock.epoch.load(Ordering::Acquire) != epoch {
                 return;
@@ -940,28 +793,8 @@ fn decode_queue(
                 }
                 break;
             }
-            let karaoke_on = clock.karaoke_enabled.load(Ordering::Relaxed) && karaoke.is_some();
-            let vocals = if karaoke_on && let Some(worker) = karaoke.as_ref() {
-                let slot = crate::karaoke::VocalSlot::new();
-                worker.submit_packet(
-                    epoch,
-                    track_seq,
-                    format.rate.get(),
-                    format.channels.get(),
-                    samples.clone(),
-                    slot.clone(),
-                );
-                submitted_karaoke = true;
-                Some(slot)
-            } else {
-                None
-            };
-            let target_frames = if karaoke_on {
-                format.rate.get() as usize * KARAOKE_LOOKAHEAD_SECS
-            } else {
-                0
-            };
-            if !lookahead.push(
+            if !send_packet(
+                &tx,
                 Packet {
                     listen: Some(listen.clone()),
                     epoch,
@@ -969,20 +802,13 @@ fn decode_queue(
                     position: first.then_some(position),
                     format,
                     samples,
-                    vocals,
                     end: false,
                 },
-                &tx,
                 &clock,
-                epoch,
-                target_frames,
             ) {
                 return;
             }
             first = false;
-        }
-        if submitted_karaoke && let Some(worker) = karaoke.as_ref() {
-            worker.end_track(epoch, track_seq);
         }
         position = 0.;
         // Choosing and recording the next track under one lock lets the player
@@ -1007,9 +833,6 @@ fn decode_queue(
             current = Some(track);
         }
     }
-    if !lookahead.flush_all(&tx, &clock) {
-        return;
-    }
     if let Some(format) = final_format {
         send_packet(
             &tx,
@@ -1020,7 +843,6 @@ fn decode_queue(
                 position: None,
                 format,
                 samples: vec![],
-                vocals: None,
                 end: true,
             },
             &clock,
@@ -1161,8 +983,6 @@ fn run(
     let mut original: Option<ShuffleOrder> = None;
     let mut plan_boundary = 0;
     let mut pending_output: Option<(Packet, Instant)> = None;
-    let mut karaoke_worker: Option<crate::karaoke::KaraokeWorker> = None;
-    let mut karaoke_status = crate::karaoke::KaraokeStatus::Off;
     // How long the current stream has waited for audio; cleared once samples flow.
     let mut stall = Stall::default();
     let mut media = platform.media_controls();
@@ -1237,13 +1057,6 @@ fn run(
             last_device_check = Instant::now();
         }
         drain_listens(&clock, &mut tracker, &mut listen_seed, &events);
-        for status in clock.karaoke_status_rx.try_iter() {
-            if karaoke_status != status {
-                karaoke_status = status.clone();
-                let _ = events.send(PlayerEvent::KaraokeStatus(status));
-                revision += 1;
-            }
-        }
         let active = clock.active.load(Ordering::Acquire);
         let boundary = clock.boundary.load(Ordering::Acquire);
         if active != usize::MAX && boundary != last_boundary {
@@ -1567,33 +1380,11 @@ fn run(
                         (queue, index) = order.restore(std::mem::take(&mut queue), index);
                         queue_dirty = true;
                     }
-                    let karaoke_toggled = prefs.karaoke != value.karaoke;
                     prefs = *value;
                     clock.volume.store(
                         (prefs.volume.clamp(0., 1.) as f64).to_bits(),
                         Ordering::Relaxed,
                     );
-                    clock
-                        .karaoke_enabled
-                        .store(prefs.karaoke, Ordering::Relaxed);
-                    clock.vocal_gain.store(
-                        prefs.karaoke_vocal_gain.clamp(0., 1.).to_bits(),
-                        Ordering::Relaxed,
-                    );
-                    if karaoke_toggled {
-                        if !prefs.karaoke {
-                            if let Some(worker) = karaoke_worker.as_ref() {
-                                worker.reset();
-                            }
-                            karaoke_status = crate::karaoke::KaraokeStatus::Off;
-                            let _ = events.send(PlayerEvent::KaraokeStatus(karaoke_status.clone()));
-                        } else if karaoke_worker.is_some() && started {
-                            karaoke_status = crate::karaoke::KaraokeStatus::Preparing;
-                            let _ = events.send(PlayerEvent::KaraokeStatus(karaoke_status.clone()));
-                            base_position = position(&clock);
-                            restart = true;
-                        }
-                    }
                     if started
                         && (regain
                             || (replanned
@@ -1602,40 +1393,6 @@ fn run(
                         base_position = position(&clock);
                         restart = true;
                     }
-                }
-                PlayerCommand::KaraokeModel(path) => {
-                    karaoke_worker = path.map(|model_path| {
-                        let status_tx = clock.karaoke_status_tx.clone();
-                        let worker = crate::karaoke::KaraokeWorker::spawn(
-                            crate::karaoke::OrtVocalSeparator::factory(model_path),
-                            clock.epoch.clone(),
-                            Arc::new(move |status| {
-                                let _ = status_tx.send(status);
-                            }),
-                        );
-                        worker.preload();
-                        worker
-                    });
-                    if prefs.karaoke && karaoke_worker.is_some() {
-                        karaoke_status = crate::karaoke::KaraokeStatus::Preparing;
-                        let _ = events.send(PlayerEvent::KaraokeStatus(karaoke_status.clone()));
-                        if started {
-                            base_position = position(&clock);
-                            restart = true;
-                        }
-                    }
-                }
-                PlayerCommand::KaraokeStatus(status) => {
-                    if karaoke_status != status {
-                        karaoke_status = status.clone();
-                        let _ = events.send(PlayerEvent::KaraokeStatus(status));
-                    }
-                }
-                PlayerCommand::KaraokeVocalGain(gain) => {
-                    prefs.karaoke_vocal_gain = gain.clamp(0.0, 1.0);
-                    clock
-                        .vocal_gain
-                        .store(prefs.karaoke_vocal_gain.to_bits(), Ordering::Relaxed);
                 }
                 PlayerCommand::ClearError => {
                     error = None;
@@ -1683,16 +1440,13 @@ fn run(
                 let clock = clock.clone();
                 let errors = error_tx.clone();
                 let runtime = runtime.clone();
-                let karaoke = karaoke_worker.clone();
                 match &platform {
                     #[cfg(feature = "test-support")]
                     PlaybackPlatform::Scripted(requests, _) => requests.send(request)?,
                     _ => {
                         std::thread::Builder::new()
                             .name("sonora-decoder".into())
-                            .spawn(move || {
-                                decode_queue(request, tx, clock, errors, runtime, karaoke)
-                            })?;
+                            .spawn(move || decode_queue(request, tx, clock, errors, runtime))?;
                     }
                 }
                 started = true;
@@ -1884,7 +1638,6 @@ fn run(
                     queue_revision: queue_edits.revision(),
                     can_undo_queue: queue_edits.can_undo(),
                     error: error.clone(),
-                    karaoke_status: karaoke_status.clone(),
                 }));
             }
             last_snapshot = Instant::now();
@@ -1977,7 +1730,6 @@ mod tests {
                 format: audio_format,
                 samples,
                 end: false,
-                vocals: None,
             })
             .unwrap();
         }
@@ -2104,8 +1856,7 @@ mod tests {
         let (tx, rx) = flume::bounded(96);
         let (errors, error_rx) = flume::unbounded();
         let runtime = tokio::runtime::Handle::current();
-        let worker =
-            std::thread::spawn(move || decode_queue(request, tx, clock, errors, runtime, None));
+        let worker = std::thread::spawn(move || decode_queue(request, tx, clock, errors, runtime));
         let mut actual = vec![vec![]; formats.len()];
         let mut first = [true; 3];
         loop {
@@ -2151,7 +1902,6 @@ mod tests {
                 format,
                 samples,
                 end: false,
-                vocals: None,
             })
             .unwrap();
         }
@@ -2229,8 +1979,7 @@ mod tests {
         let (tx, pcm) = flume::bounded(96);
         let (errors, error_rx) = flume::unbounded();
         let runtime = tokio::runtime::Handle::current();
-        let worker =
-            std::thread::spawn(move || decode_queue(request, tx, clock, errors, runtime, None));
+        let worker = std::thread::spawn(move || decode_queue(request, tx, clock, errors, runtime));
         let (_, error) = tokio::time::timeout(Duration::from_secs(10), error_rx.recv_async())
             .await
             .unwrap()
@@ -2290,7 +2039,7 @@ mod tests {
         let decoder_clock = clock.clone();
         let (done, finished) = flume::bounded(1);
         std::thread::spawn(move || {
-            decode_queue(request, tx, decoder_clock, errors, runtime, None);
+            decode_queue(request, tx, decoder_clock, errors, runtime);
             let _ = done.send(());
         });
         // Wait until the decoder holds the download and is blocked reading it.
@@ -2476,7 +2225,6 @@ mod tests {
             format: format(44_100, 1),
             samples: vec![0.1; 44_100],
             end: false,
-            vocals: None,
         })
         .unwrap();
         let (changes, _) = flume::unbounded();
@@ -2586,7 +2334,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.1, 0.2, 0.3, 0.4],
             end: false,
-            vocals: None,
         })
         .unwrap();
         tx.send(Packet {
@@ -2597,7 +2344,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.5, 0.6, 0.7, 0.8],
             end: false,
-            vocals: None,
         })
         .unwrap();
         let mut source = test_source(clock.clone(), rx);
@@ -2629,7 +2375,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.1; 8],
             end: false,
-            vocals: None,
         })
         .unwrap();
         tx.send(Packet {
@@ -2640,7 +2385,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.5; 4],
             end: false,
-            vocals: None,
         })
         .unwrap();
         let mut source = test_source(clock.clone(), rx);
@@ -2652,7 +2396,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.1; 8],
             end: false,
-            vocals: None,
         });
         assert_eq!(source.next(), Some(0.5));
         assert_eq!(
@@ -2676,7 +2419,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.8; 3072],
             end: false,
-            vocals: None,
         })
         .unwrap();
         let mut source = test_source(clock.clone(), rx);
@@ -2707,7 +2449,6 @@ mod tests {
             format: format(48_000, 2),
             samples: vec![0.; 1536],
             end: false,
-            vocals: None,
         })
         .unwrap();
         source.by_ref().take(1536).for_each(drop);

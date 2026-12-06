@@ -13,25 +13,8 @@ mkdir -p "$PWD/dist"
 staging_dir="$(mktemp -d "$PWD/dist/.sonora-bundle.XXXXXX")"
 trap 'rm -rf "$staging_dir"' EXIT
 app_path="$staging_dir/Sonora.app"
-mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Frameworks" "$app_path/Contents/Resources"
+mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 cp "target/$profile/sonora" "$app_path/Contents/MacOS/sonora"
-# Karaoke loads ONNX Runtime from Contents/Frameworks at run time. Without it
-# the app still runs but karaoke is unavailable, so a release (with
-# SONORA_REQUIRE_ORT=1) must not ship without it.
-ort_dylib="${ORT_DYLIB_PATH:-}"
-if [[ -z "$ort_dylib" || ! -f "$ort_dylib" ]]; then
-  if ! ort_dylib="$(scripts/onnxruntime.sh target/ort-cache)"; then
-    ort_dylib=""
-    if [[ "${SONORA_REQUIRE_ORT:-}" == 1 ]]; then
-      print -u2 'Error: could not get libonnxruntime.dylib.'
-      exit 1
-    fi
-    print -u2 'Warning: could not get libonnxruntime.dylib; karaoke mode will be unavailable in this bundle.'
-  fi
-fi
-if [[ -n "$ort_dylib" && -f "$ort_dylib" ]]; then
-  cp "$ort_dylib" "$app_path/Contents/Frameworks/libonnxruntime.dylib"
-fi
 if [[ ! -f assets/Sonora.icns ]]; then
   mkdir -p target/Sonora.iconset
   /usr/bin/swift scripts/icon.swift target/Sonora.iconset
@@ -69,11 +52,7 @@ fi
 if [[ -z "$identity" ]]; then
   print -u2 'No "Sonora Code Signing" certificate: signing ad hoc, so macOS asks for permissions again.'
 fi
-for dylib in "$app_path"/Contents/Frameworks/*.dylib(N); do
-  /usr/bin/codesign --force --sign "${identity:--}" "$dylib"
-done
 /usr/bin/codesign --force --sign "${identity:--}" "$app_path"
-/usr/bin/codesign --verify --deep --strict "$app_path"
 destination="$PWD/dist/Sonora.app"
 # Replace the bundle without overwriting the running executable's inode.
 if [[ -d "$destination" ]]; then

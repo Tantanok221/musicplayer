@@ -134,7 +134,6 @@ jobs:
         if: steps.tip.outputs.current == 'true'
         env:
           SONORA_COMMIT: ${{ env.COMMIT }}
-          SONORA_REQUIRE_ORT: 1
         run: |
           cargo build --release --locked --bin sonora
           scripts/bundle.sh release

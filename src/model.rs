@@ -380,20 +380,6 @@ pub struct Preferences {
     pub history_provider: Option<crate::history::HistoryProvider>,
     /// When the last queued song starts, add songs that sound like it.
     pub auto_mix: bool,
-    /// Per-device karaoke mode (not synced across devices). Off by default.
-    #[serde(skip_serializing_if = "is_false")]
-    pub karaoke: bool,
-    /// Per-device vocal level in karaoke mode (0.0 = removed, 1.0 = original).
-    #[serde(skip_serializing_if = "is_zero_f32")]
-    pub karaoke_vocal_gain: f32,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn is_zero_f32(value: &f32) -> bool {
-    *value == 0.0
 }
 /// What counts as a favorite on the Favorites page.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -485,8 +471,6 @@ impl Default for Preferences {
             listenbrainz_user: String::new(),
             history_provider: None,
             auto_mix: true,
-            karaoke: false,
-            karaoke_vocal_gain: 0.0,
         }
     }
 }
@@ -531,7 +515,6 @@ pub struct PlaybackSnapshot {
     pub queue_revision: u64,
     pub can_undo_queue: bool,
     pub error: Option<String>,
-    pub karaoke_status: crate::karaoke::KaraokeStatus,
 }
 
 pub fn normalize(value: &str) -> String {

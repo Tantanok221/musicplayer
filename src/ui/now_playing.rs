@@ -604,7 +604,6 @@ impl MusicApp {
                     .text_color(colors.muted)
                     .child(technical(&track)),
             )
-            .child(self.karaoke_controls(cx))
             .child(
                 div()
                     .mt_6()

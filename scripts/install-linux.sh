@@ -52,18 +52,6 @@ if command -v desktop-file-validate >/dev/null; then
 fi
 # Rename instead of overwriting an executable that may still be running.
 mv -f "$staging_dir/sonora" "$bin_dir/sonora"
-# Install libonnxruntime.so alongside sonora so karaoke mode can load it at runtime.
-ort_so="${ORT_DYLIB_PATH:-}"
-if [[ -z "$ort_so" || ! -f "$ort_so" ]]; then
-  if ! ort_so=$(scripts/onnxruntime.sh "$target_dir/ort-cache"); then
-    ort_so=""
-    printf '%s\n' 'Warning: could not get libonnxruntime.so; karaoke mode will be unavailable until installed.' >&2
-  fi
-fi
-if [[ -n "$ort_so" && -f "$ort_so" ]]; then
-  install -m 755 "$ort_so" "$staging_dir/libonnxruntime.so"
-  mv -f "$staging_dir/libonnxruntime.so" "$bin_dir/libonnxruntime.so"
-fi
 install -m 644 "$staging_dir/app.sonora.player.desktop" "$desktop_dir/app.sonora.player.desktop"
 if command -v update-desktop-database >/dev/null; then
   update-desktop-database "$desktop_dir"
