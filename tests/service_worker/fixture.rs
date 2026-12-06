@@ -182,8 +182,8 @@ async fn slskd_download(
         && body
             == json!({"username":"fixture-peer","files":[{"filename":"Fixture Album\\song.flac","size":100}]})
     {
-        state.record(Request::new("slskd/enqueue", &[]));
         let hold = state.data.lock().unwrap().library.hold_endpoint == Some("slskd/enqueue");
+        state.record(Request::new("slskd/enqueue", &[]));
         if hold {
             let _ = state.held_gate.recv_async().await;
         }
@@ -594,7 +594,8 @@ async fn navidrome(
         params: query.clone(),
         song_ids,
     };
-    state.record(request.clone());
+    // Decided before the request is recorded: a test that saw it can change
+    // these flags without racing this request.
     let (offline, hold_sync, hold_scrobble, fail_artwork, hold_endpoint) = {
         let data = state.data.lock().unwrap();
         (
@@ -605,6 +606,7 @@ async fn navidrome(
             data.library.hold_endpoint == Some(endpoint.as_str()),
         )
     };
+    state.record(request.clone());
     if offline {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
