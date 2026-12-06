@@ -680,9 +680,11 @@ impl MusicApp {
                 window,
                 |app, _, event: &SliderEvent, _, cx| match event {
                     SliderEvent::Change(SliderValue::Single(value)) => {
+                        app.karaoke.adjusting(true);
                         app.preview_karaoke_vocal_gain(*value, cx);
                     }
                     SliderEvent::Release(SliderValue::Single(value)) => {
+                        app.karaoke.adjusting(false);
                         app.commit_karaoke_vocal_gain(*value, cx);
                     }
                     _ => {}

@@ -8,6 +8,19 @@ pub(crate) struct KaraokeUi {
     pub enabled: bool,
     pub vocal_gain: f32,
     pub status: KaraokeStatus,
+    /// The pointer is over the icon, or over the panel above it.
+    hover_icon: bool,
+    hover_panel: bool,
+    /// The vocal slider is being dragged, which may leave the panel.
+    adjusting: bool,
+}
+
+/// What the bubble above the karaoke icon says without a hover.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KaraokeNotice {
+    pub label: String,
+    pub problem: bool,
+    pub retry: bool,
 }
 
 impl KaraokeUi {
@@ -23,6 +36,8 @@ impl KaraokeUi {
         let next = !prefs.karaoke;
         prefs.karaoke = next;
         self.enabled = next;
+        self.hover_panel = false;
+        self.adjusting = false;
         if !next {
             self.status = KaraokeStatus::Off;
         } else if matches!(
@@ -55,12 +70,56 @@ impl KaraokeUi {
         true
     }
 
-    pub(crate) fn retry_visible(&self) -> bool {
-        self.enabled && matches!(self.status, KaraokeStatus::Unavailable(_))
+    pub(crate) fn hover_icon(&mut self, hovered: bool) {
+        self.hover_icon = hovered;
     }
 
-    pub(crate) fn slider_visible(&self) -> bool {
+    pub(crate) fn hover_panel(&mut self, hovered: bool) {
+        self.hover_panel = hovered;
+    }
+
+    pub(crate) fn adjusting(&mut self, adjusting: bool) {
+        self.adjusting = adjusting;
+    }
+
+    /// The vocal slider above the icon: open while karaoke is on and the
+    /// pointer is over the icon or the panel, or the slider is held. Not
+    /// when karaoke is unavailable, as there is nothing to adjust.
+    pub(crate) fn panel_visible(&self) -> bool {
         self.enabled
+            && !matches!(self.status, KaraokeStatus::Unavailable(_))
+            && (self.hover_icon || self.hover_panel || self.adjusting)
+    }
+
+    /// A closed panel can't be hovered; forget a hover it never saw end.
+    pub(crate) fn panel_closed(&mut self) {
+        self.hover_panel = false;
+    }
+
+    /// What karaoke must tell without a hover: a download in progress, or a
+    /// problem. Preparing happens at every song start, so it stays quiet.
+    pub(crate) fn notice(&self) -> Option<KaraokeNotice> {
+        if !self.enabled {
+            return None;
+        }
+        let (problem, retry) = match self.status {
+            KaraokeStatus::Downloading { .. } => (false, false),
+            KaraokeStatus::Paused => (true, false),
+            KaraokeStatus::Unavailable(_) => (true, true),
+            _ => return None,
+        };
+        Some(KaraokeNotice {
+            label: self.status_label()?,
+            problem,
+            retry,
+        })
+    }
+
+    /// The status line in the hover panel, while karaoke gets ready.
+    pub(crate) fn panel_status(&self) -> Option<String> {
+        matches!(self.status, KaraokeStatus::Preparing)
+            .then(|| self.status_label())
+            .flatten()
     }
 
     pub(crate) fn vocal_level_label(&self) -> String {
@@ -121,13 +180,18 @@ impl MusicApp {
         }
     }
 
-    /// Karaoke toggle, vocal-level slider, and status indicator for Now Playing.
+    /// The karaoke icon for Now Playing. Hovering it while karaoke is on
+    /// opens a vocal slider above it; downloads and problems show above it
+    /// without a hover.
     pub(super) fn karaoke_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = ink(cx);
         let remote = self.device_status.remote_id().is_some();
         let enabled = self.karaoke.enabled;
-        let status_label = self.karaoke.status_label();
-        let vocal_label = self.karaoke.vocal_level_label();
+        let panel_visible = self.karaoke.panel_visible();
+        if !panel_visible {
+            self.karaoke.panel_closed();
+        }
+        let notice = self.karaoke.notice();
 
         let toggle = div()
             .id("karaoke-toggle")
@@ -135,39 +199,58 @@ impl MusicApp {
             .role(Role::Button)
             .aria_label("Karaoke")
             .aria_selected(enabled)
-            .px_2p5()
-            .py_1()
-            .rounded_md()
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
             .border_1()
-            .border_color(if enabled { colors.accent } else { colors.line })
+            .border_color(if enabled {
+                colors.accent.opacity(0.6)
+            } else {
+                colors.line.opacity(0.)
+            })
             .bg(if enabled {
                 colors.accent.opacity(0.18)
             } else {
-                colors.panel.opacity(0.6)
+                colors.panel.opacity(0.)
             })
-            .text_size(px(11.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if enabled { colors.accent } else { colors.text })
+            .text_color(if enabled { colors.accent } else { colors.muted })
+            .child(Icon::new(Glyph::MicVocal).size(px(15.)))
+            .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                app.karaoke.hover_icon(*hovered);
+                cx.notify();
+            }))
+            .when(!enabled, |el| {
+                el.tooltip(|window, cx| tooltip::Tooltip::new("Karaoke").build(window, cx))
+            })
             .when(remote, |el| el.opacity(0.5))
             .when(!remote, |el| {
                 el.cursor_pointer()
+                    .hover(|el| el.bg(colors.panel))
                     .on_click(cx.listener(|app, _, _, cx| app.toggle_karaoke(cx)))
-            })
-            .child("Karaoke");
+            });
 
-        let mut container = div().mt_4().flex().flex_col().gap_2();
-        let mut row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .child(toggle);
-
-        if self.karaoke.slider_visible() {
-            row = row
+        let panel = panel_visible.then(|| {
+            let vocal_label = self.karaoke.vocal_level_label();
+            div()
+                .id("karaoke-panel")
+                .test_support()
+                .w(px(84.))
+                .py_2()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(colors.line)
+                .bg(cx.theme().popover)
+                .shadow_lg()
                 .child(
                     Slider::new(&self.karaoke_vocals)
-                        .w(px(96.))
+                        .vertical()
+                        .h(px(88.))
                         .accessibility_label("Vocal level"),
                 )
                 .child(
@@ -176,58 +259,108 @@ impl MusicApp {
                         .test_support()
                         .role(Role::Status)
                         .aria_label(vocal_label.clone())
-                        .text_size(px(11.))
+                        .text_size(px(10.))
                         .text_color(colors.muted)
                         .child(vocal_label),
-                );
-        }
-
-        container = container.child(row);
-
-        if let Some(label) = status_label {
-            let tone = match &self.karaoke.status {
-                KaraokeStatus::Unavailable(_) | KaraokeStatus::Paused => colors.accent,
-                _ => colors.muted,
-            };
-            let mut status_row = div().flex().items_center().flex_wrap().gap_2().child(
-                div()
-                    .id("karaoke-status")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(label.clone())
-                    .text_size(px(11.))
-                    .text_color(tone)
-                    .child(label),
-            );
-            if self.karaoke.retry_visible() && !remote {
-                status_row = status_row.child(
+                )
+                .children(self.karaoke.panel_status().map(|label| {
                     div()
-                        .id("karaoke-retry")
+                        .id("karaoke-status")
                         .test_support()
-                        .role(Role::Button)
-                        .aria_label("Retry")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(colors.line)
-                        .text_size(px(11.))
-                        .text_color(colors.text)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| app.retry_karaoke(cx)))
-                        .child("Retry"),
-                );
-            }
-            container = container.child(status_row);
-        }
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .px_1()
+                        .text_center()
+                        .text_size(px(10.))
+                        .text_color(colors.muted)
+                        .child(label)
+                }))
+        });
 
-        container.into_any_element()
+        let notice = notice.map(|notice| {
+            div()
+                .id("karaoke-notice")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(notice.label.clone())
+                .max_w(px(320.))
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if notice.problem {
+                    colors.accent.opacity(0.6)
+                } else {
+                    colors.line
+                })
+                .bg(cx.theme().popover)
+                .shadow_md()
+                .text_size(px(11.))
+                .text_color(if notice.problem {
+                    colors.accent
+                } else {
+                    colors.muted
+                })
+                .child(div().min_w_0().child(notice.label))
+                .when(notice.retry && !remote, |row| {
+                    row.child(
+                        div()
+                            .id("karaoke-retry")
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label("Retry")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.line)
+                            .text_color(colors.text)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(colors.panel))
+                            .on_click(cx.listener(|app, _, _, cx| app.retry_karaoke(cx)))
+                            .child("Retry"),
+                    )
+                })
+        });
+
+        // Floats above the icon, outside the scrolling page. The bottom
+        // padding joins it to the icon so the pointer can move up into it.
+        let floating = (panel.is_some() || notice.is_some()).then(|| {
+            deferred(
+                anchored().anchor(Anchor::BottomLeft).child(
+                    div()
+                        .id("karaoke-floating")
+                        .pb_1p5()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1p5()
+                        .children(panel)
+                        .children(notice)
+                        .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                            app.karaoke.hover_panel(*hovered);
+                            cx.notify();
+                        })),
+                ),
+            )
+            .with_priority(1)
+        });
+
+        div()
+            .mt_3()
+            .flex()
+            .child(div().flex().flex_col().children(floating).child(toggle))
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::KaraokeUi;
+    use super::{KaraokeNotice, KaraokeUi};
     use crate::{karaoke::KaraokeStatus, model::Preferences};
 
     #[test]
@@ -235,7 +368,9 @@ mod tests {
         let mut prefs = Preferences::default();
         let mut ui = KaraokeUi::default();
         ui.sync_preferences(&prefs);
-        assert!(!ui.slider_visible());
+        ui.hover_icon(true);
+        assert!(!ui.panel_visible(), "no slider while karaoke is off");
+        ui.hover_icon(false);
         assert_eq!(ui.status_label(), None);
 
         // Stale status events while disabled are ignored.
@@ -245,8 +380,22 @@ mod tests {
         // Toggle on -> Preparing.
         assert!(ui.toggle(&mut prefs));
         assert!(prefs.karaoke);
-        assert!(ui.slider_visible());
+        assert!(!ui.panel_visible(), "the slider waits for a hover");
         assert_eq!(ui.status_label().as_deref(), Some("Preparing karaoke…"));
+        assert_eq!(ui.notice(), None, "preparing stays quiet");
+        assert_eq!(ui.panel_status().as_deref(), Some("Preparing karaoke…"));
+
+        // Open while the icon or panel is hovered, or the slider is held.
+        ui.hover_icon(true);
+        assert!(ui.panel_visible());
+        ui.hover_panel(true);
+        ui.hover_icon(false);
+        assert!(ui.panel_visible());
+        ui.adjusting(true);
+        ui.hover_panel(false);
+        assert!(ui.panel_visible());
+        ui.adjusting(false);
+        assert!(!ui.panel_visible());
 
         ui.on_status(KaraokeStatus::Downloading {
             downloaded: 25,
@@ -256,9 +405,18 @@ mod tests {
             ui.status_label().as_deref(),
             Some("Downloading karaoke model (25%)…")
         );
+        assert_eq!(
+            ui.notice(),
+            Some(KaraokeNotice {
+                label: "Downloading karaoke model (25%)…".into(),
+                problem: false,
+                retry: false,
+            })
+        );
 
         ui.on_status(KaraokeStatus::Active);
         assert_eq!(ui.status_label().as_deref(), Some("Karaoke active"));
+        assert_eq!(ui.notice(), None);
 
         ui.on_status(KaraokeStatus::Paused);
         assert_eq!(
@@ -266,11 +424,23 @@ mod tests {
             Some("Karaoke paused — device too slow")
         );
 
+        assert_eq!(
+            ui.notice().map(|n| (n.problem, n.retry)),
+            Some((true, false))
+        );
+
         ui.on_status(KaraokeStatus::Unavailable("model missing".into()));
         assert_eq!(
             ui.status_label().as_deref(),
             Some("Karaoke unavailable: model missing")
         );
+        assert_eq!(
+            ui.notice().map(|n| (n.problem, n.retry)),
+            Some((true, true))
+        );
+        ui.hover_icon(true);
+        assert!(!ui.panel_visible(), "nothing to adjust while unavailable");
+        ui.hover_icon(false);
 
         ui.set_vocal_gain(1.5, &mut prefs);
         assert_eq!(prefs.karaoke_vocal_gain, 1.0);
@@ -283,7 +453,8 @@ mod tests {
         // Toggle off -> Off, slider hidden.
         assert!(!ui.toggle(&mut prefs));
         assert!(!prefs.karaoke);
-        assert!(!ui.slider_visible());
+        assert!(!ui.panel_visible());
         assert_eq!(ui.status_label(), None);
+        assert_eq!(ui.notice(), None);
     }
 }
